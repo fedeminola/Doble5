@@ -6,6 +6,7 @@ from django.http import HttpResponse, HttpResponseRedirect
 from django.urls import reverse
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.contrib.auth.models import User
+from django.utils import timezone
 from unfold.admin import ModelAdmin
 from .models import (
     Sede, Cancha, Cliente, Turno, Caja, MovimientoCaja,
@@ -14,6 +15,16 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _excel_datetime(value):
+    """Convierte datetimes de Django a datetimes compatibles con xlwt."""
+    if timezone.is_aware(value):
+        return timezone.make_naive(
+            timezone.localtime(value),
+            timezone.get_default_timezone(),
+        )
+    return value
 
 # Inline admin for UserProfile
 class UserProfileInline(admin.StackedInline):
@@ -119,7 +130,7 @@ class ArticuloAdmin(ModelAdmin):
                 articulo_id__in=selected_article_ids
             ).select_related('articulo', 'compra__proveedor').order_by('compra__fecha', 'pk'):
                 movimientos.append({
-                    'fecha': item.compra.fecha,
+                    'fecha': _excel_datetime(item.compra.fecha),
                     'articulo': item.articulo,
                     'tipo': 'Compra',
                     'cantidad': item.cantidad,
@@ -131,7 +142,7 @@ class ArticuloAdmin(ModelAdmin):
                 articulo_id__in=selected_article_ids
             ).select_related('articulo', 'venta__usuario').order_by('venta__fecha', 'pk'):
                 movimientos.append({
-                    'fecha': item.venta.fecha,
+                    'fecha': _excel_datetime(item.venta.fecha),
                     'articulo': item.articulo,
                     'tipo': 'Venta',
                     'cantidad': item.cantidad,
