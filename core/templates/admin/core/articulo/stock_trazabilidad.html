@@ -1,0 +1,70 @@
+{% extends "admin/base_site.html" %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">Inicio</a>
+    &rsaquo; <a href="{% url 'admin:core_articulo_changelist' %}">Artículos</a>
+    &rsaquo; Trazabilidad de stock
+</div>
+{% endblock %}
+
+{% block content %}
+<h1>Trazabilidad de stock</h1>
+
+{% if articulos %}
+<p>Artículos seleccionados: {{ selected_count }}</p>
+<table>
+    <thead>
+        <tr>
+            <th>Artículo</th>
+            <th>Sede</th>
+            <th>Stock actual</th>
+            <th>Stock mínimo</th>
+        </tr>
+    </thead>
+    <tbody>
+    {% for articulo in articulos %}
+        <tr>
+            <td>{{ articulo.descripcion }}</td>
+            <td>{{ articulo.sede }}</td>
+            <td>{{ articulo.stock }}</td>
+            <td>{{ articulo.stock_minimo }}</td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+<h2>Movimientos</h2>
+<table id="result_list">
+    <thead>
+        <tr>
+            <th>Fecha</th>
+            <th>Artículo</th>
+            <th>Sede</th>
+            <th>Movimiento</th>
+            <th>Cantidad</th>
+            <th>Referencia</th>
+            <th>Saldo acumulado</th>
+        </tr>
+    </thead>
+    <tbody>
+    {% for movimiento in movimientos %}
+        <tr>
+            <td>{{ movimiento.fecha|date:"d/m/Y H:i" }}</td>
+            <td>{{ movimiento.articulo.descripcion }}</td>
+            <td>{{ movimiento.articulo.sede }}</td>
+            <td>{{ movimiento.tipo }}</td>
+            <td>{% if movimiento.variacion > 0 %}+{% endif %}{{ movimiento.variacion }}</td>
+            <td>{{ movimiento.referencia }}</td>
+            <td>{{ movimiento.saldo }}</td>
+        </tr>
+    {% empty %}
+        <tr><td colspan="7">No hay compras ni ventas registradas para los artículos seleccionados.</td></tr>
+    {% endfor %}
+    </tbody>
+</table>
+<p><a href="{% url 'admin:core_articulo_changelist' %}">Volver a Artículos</a></p>
+{% else %}
+<p>No se seleccionaron artículos.</p>
+<p><a href="{% url 'admin:core_articulo_changelist' %}">Volver a Artículos</a></p>
+{% endif %}
+{% endblock %}

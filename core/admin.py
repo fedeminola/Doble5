@@ -1,4 +1,9 @@
 from django.contrib import admin
+from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
+from django.http import HttpResponseRedirect
+from django.template.response import TemplateResponse
+from django.urls import path, reverse
+from django.utils.http import urlencode
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.contrib.auth.models import User
 from unfold.admin import ModelAdmin
@@ -95,6 +100,80 @@ class ArticuloAdmin(ModelAdmin):
     list_filter = ('sede',)
     search_fields = ('descripcion',)
     readonly_fields = ('stock',)
+    actions = ('stock_trazabilidad',)
+
+    @admin.action(description='Ver trazabilidad de stock de los artículos seleccionados')
+    def stock_trazabilidad(self, request, queryset):
+        selected_ids = request.POST.getlist(ACTION_CHECKBOX_NAME)
+        url = reverse('admin:core_articulo_stock_trazabilidad')
+        query_string = urlencode({'ids': selected_ids}, doseq=True)
+        return HttpResponseRedirect(f'{url}?{query_string}')
+
+    def get_urls(self):
+        urls = super().get_urls()
+        custom_urls = [
+            path(
+                'stock-trazabilidad/',
+                self.admin_site.admin_view(self.stock_trazabilidad_view),
+                name='stock_trazabilidad',
+            ),
+        ]
+        return custom_urls + urls
+
+    def stock_trazabilidad_view(self, request):
+        selected_ids = request.GET.getlist('ids')
+        articulos = list(
+            self.get_queryset(request)
+            .filter(pk__in=selected_ids)
+            .select_related('sede')
+            .order_by('descripcion')
+        )
+
+        selected_articles = {articulo.pk: articulo for articulo in articulos}
+        selected_article_ids = list(selected_articles)
+        movimientos = []
+        for item in ItemCompra.objects.filter(
+            articulo_id__in=selected_article_ids
+        ).select_related('articulo', 'compra__proveedor').order_by('compra__fecha', 'pk'):
+            movimientos.append({
+                'fecha': item.compra.fecha,
+                'articulo': item.articulo,
+                'tipo': 'Compra',
+                'cantidad': item.cantidad,
+                'variacion': item.cantidad,
+                'referencia': f'Compra #{item.compra_id} - {item.compra.proveedor}',
+            })
+
+        for item in ItemVenta.objects.filter(
+            articulo_id__in=selected_article_ids
+        ).select_related('articulo', 'venta__usuario').order_by('venta__fecha', 'pk'):
+            movimientos.append({
+                'fecha': item.venta.fecha,
+                'articulo': item.articulo,
+                'tipo': 'Venta',
+                'cantidad': item.cantidad,
+                'variacion': -item.cantidad,
+                'referencia': f'Venta #{item.venta_id}',
+            })
+
+        movimientos.sort(key=lambda movimiento: (movimiento['fecha'], movimiento['tipo']))
+        saldos = {articulo.pk: 0 for articulo in articulos}
+        for movimiento in movimientos:
+            saldos[movimiento['articulo'].pk] += movimiento['variacion']
+            movimiento['saldo'] = saldos[movimiento['articulo'].pk]
+
+        context = {
+            **self.admin_site.each_context(request),
+            'title': 'Trazabilidad de stock',
+            'articulos': articulos,
+            'movimientos': movimientos,
+            'selected_count': len(articulos),
+            'opts': self.model._meta,
+            'cl': None,
+        }
+        return TemplateResponse(
+            request, 'admin/core/articulo/stock_trazabilidad.html', context
+        )
 
 admin.site.register(Sede, ModelAdmin)
 admin.site.register(Cancha, ModelAdmin)

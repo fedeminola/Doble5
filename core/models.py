@@ -2,6 +2,7 @@ from django.db import models, transaction
 from django.contrib.auth.models import User
 from django.dispatch import receiver
 from django.db.models.signals import post_save, m2m_changed, post_delete
+from django.utils import timezone
 from decimal import Decimal
 
 class Sede(models.Model):
@@ -50,7 +51,15 @@ class Turno(models.Model):
     observaciones = models.TextField(blank=True)
 
     def __str__(self):
-        return f"Turno en {self.cancha} - {self.fecha_hora_inicio.strftime('%d/%m %H:%M')}"
+        fecha_hora = (
+            timezone.localtime(
+                self.fecha_hora_inicio,
+                timezone.get_default_timezone(),
+            )
+            if timezone.is_aware(self.fecha_hora_inicio)
+            else self.fecha_hora_inicio
+        )
+        return f"Turno en {self.cancha} - {fecha_hora.strftime('%d/%m %H:%M')}"
 
     def save(self, *args, **kwargs):
         user = kwargs.pop('user', None)
@@ -58,7 +67,20 @@ class Turno(models.Model):
         
         if self.estado == 'ocupado' and user:
             try:
-                caja = Caja.objects.get(sede=self.cancha.sede, fecha=self.fecha_hora_inicio.date(), abierta=True, tipo='CANCHA')
+                fecha_turno = (
+                    timezone.localtime(
+                        self.fecha_hora_inicio,
+                        timezone.get_default_timezone(),
+                    ).date()
+                    if timezone.is_aware(self.fecha_hora_inicio)
+                    else self.fecha_hora_inicio.date()
+                )
+                caja = Caja.objects.get(
+                    sede=self.cancha.sede,
+                    fecha=fecha_turno,
+                    abierta=True,
+                    tipo='CANCHA',
+                )
                 
                 # Sincronizar movimiento en efectivo
                 if self.monto_efectivo > 0:
@@ -204,12 +226,24 @@ class ItemVenta(models.Model):
     precio_venta_momento = models.DecimalField(max_digits=10, decimal_places=2, help_text="Precio al momento de la venta")
 
     def save(self, *args, **kwargs):
-        is_new = self._state.adding
-        super().save(*args, **kwargs)
-        if is_new:
-            with transaction.atomic():
-                self.articulo.stock -= self.cantidad
-                self.articulo.save()
+        previous = None
+        if self.pk:
+            previous = ItemVenta.objects.filter(pk=self.pk).values(
+                'articulo_id', 'cantidad'
+            ).first()
+
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+            if previous:
+                old_articulo = Articulo.objects.select_for_update().get(
+                    pk=previous['articulo_id']
+                )
+                old_articulo.stock += previous['cantidad']
+                old_articulo.save(update_fields=['stock'])
+
+            articulo = Articulo.objects.select_for_update().get(pk=self.articulo_id)
+            articulo.stock -= self.cantidad
+            articulo.save(update_fields=['stock'])
 
 @receiver(post_delete, sender=ItemVenta)
 def revert_stock_on_itemventa_delete(sender, instance, **kwargs):
@@ -236,12 +270,24 @@ class ItemCompra(models.Model):
     precio_costo_momento = models.DecimalField(max_digits=10, decimal_places=2, help_text="Costo al momento de la compra")
 
     def save(self, *args, **kwargs):
-        is_new = self._state.adding
-        super().save(*args, **kwargs)
-        if is_new:
-            with transaction.atomic():
-                self.articulo.stock += self.cantidad
-                self.articulo.save()
+        previous = None
+        if self.pk:
+            previous = ItemCompra.objects.filter(pk=self.pk).values(
+                'articulo_id', 'cantidad'
+            ).first()
+
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+            if previous:
+                old_articulo = Articulo.objects.select_for_update().get(
+                    pk=previous['articulo_id']
+                )
+                old_articulo.stock -= previous['cantidad']
+                old_articulo.save(update_fields=['stock'])
+
+            articulo = Articulo.objects.select_for_update().get(pk=self.articulo_id)
+            articulo.stock += self.cantidad
+            articulo.save(update_fields=['stock'])
 
 @receiver(post_delete, sender=ItemCompra)
 def revert_stock_on_itemcompra_delete(sender, instance, **kwargs):

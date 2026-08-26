@@ -27,6 +27,13 @@ from django.urls import reverse
 MOVIMIENTOS_HEADERS = ('ID', 'Usuario', 'Tipo', 'Método Pago', 'Monto', 'Descripción', 'Turno/Venta ID')
 
 
+def _local_day_bounds(day):
+    """Devuelve el inicio y fin de un día en la zona horaria configurada."""
+    local_timezone = timezone.get_current_timezone()
+    start = timezone.make_aware(datetime.combine(day, time.min), local_timezone)
+    return start, start + timedelta(days=1)
+
+
 def _movimientos_dataset(movimientos, tablib):
     """Construye la hoja de movimientos para los reportes Excel."""
     movimientos_sheet = tablib.Dataset(headers=MOVIMIENTOS_HEADERS, title='Movimientos')
@@ -259,7 +266,13 @@ def reporte_diario(request):
 
         specific_data = {}
         if tipo_caja == 'CANCHA':
-            specific_data['turnos_count'] = Turno.objects.filter(cancha__sede=caja.sede, fecha_hora_inicio__date=selected_date, estado='ocupado').count()
+            day_start, day_end = _local_day_bounds(selected_date)
+            specific_data['turnos_count'] = Turno.objects.filter(
+                cancha__sede=caja.sede,
+                fecha_hora_inicio__gte=day_start,
+                fecha_hora_inicio__lt=day_end,
+                estado='ocupado',
+            ).count()
         elif tipo_caja == 'BUFET':
             specific_data['ventas_count'] = Venta.objects.filter(caja=caja).count()
 
@@ -454,7 +467,13 @@ def turno_grid(request):
     if view_mode == 'week':
         start_week = selected_date - timedelta(days=selected_date.weekday())
         days_range = [start_week + timedelta(days=i) for i in range(7)]
-        turnos = Turno.objects.filter(cancha__sede=selected_sede, fecha_hora_inicio__date__range=[days_range[0], days_range[-1]]).select_related('cancha', 'cliente')
+        week_start, _ = _local_day_bounds(days_range[0])
+        _, week_end = _local_day_bounds(days_range[-1])
+        turnos = Turno.objects.filter(
+            cancha__sede=selected_sede,
+            fecha_hora_inicio__gte=week_start,
+            fecha_hora_inicio__lt=week_end,
+        ).select_related('cancha', 'cliente')
         turnos_grid = {c.id: {d: {} for d in days_range} for c in canchas}
         for t in turnos:
             local_time = t.fecha_hora_inicio.astimezone(tz)
@@ -463,7 +482,12 @@ def turno_grid(request):
                 turnos_grid[t.cancha.id][d][h] = t
         context_specific = {'view_mode': 'week', 'days_range': days_range, 'prev_week': (selected_date - timedelta(days=7)).strftime('%Y-%m-%d'), 'next_week': (selected_date + timedelta(days=7)).strftime('%Y-%m-%d')}
     else:
-        turnos = Turno.objects.filter(cancha__sede=selected_sede, fecha_hora_inicio__date=selected_date).select_related('cancha', 'cliente')
+        day_start, day_end = _local_day_bounds(selected_date)
+        turnos = Turno.objects.filter(
+            cancha__sede=selected_sede,
+            fecha_hora_inicio__gte=day_start,
+            fecha_hora_inicio__lt=day_end,
+        ).select_related('cancha', 'cliente')
         turnos_grid = {c.id: {h: None for h in range(13, 24)} for c in canchas}
         for t in turnos:
             h = t.fecha_hora_inicio.astimezone(tz).hour
