@@ -2,9 +2,10 @@ import logging
 
 from django.contrib import admin
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
-from django.http import HttpResponseRedirect
+from django.http import HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
+from django.utils.html import escape
 from django.utils.http import urlencode
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.contrib.auth.models import User
@@ -186,9 +187,25 @@ class ArticuloAdmin(ModelAdmin):
             'opts': self.model._meta,
             'cl': None,
         }
-        return TemplateResponse(
-            request, 'admin/core/articulo/stock_trazabilidad.html', context
-        )
+        try:
+            response = TemplateResponse(
+                request, 'admin/core/articulo/stock_trazabilidad.html', context
+            )
+            return response.render()
+        except Exception as exc:
+            logger.exception(
+                'Error renderizando la trazabilidad de stock. ids=%s user=%s',
+                selected_ids,
+                request.user,
+            )
+            return HttpResponse(
+                '<h1>Error en trazabilidad de stock</h1>'
+                '<p><strong>Tipo:</strong> '
+                f'{escape(type(exc).__name__)}</p>'
+                '<p><strong>Detalle:</strong> '
+                f'{escape(str(exc))}</p>',
+                status=500,
+            )
 
 admin.site.register(Sede, ModelAdmin)
 admin.site.register(Cancha, ModelAdmin)
