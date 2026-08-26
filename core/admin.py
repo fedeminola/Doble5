@@ -1,3 +1,5 @@
+import logging
+
 from django.contrib import admin
 from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.http import HttpResponseRedirect
@@ -12,6 +14,8 @@ from .models import (
     ClientePublicidad, ContratoPublicidad, Notificacion, Configuracion,
     Articulo, Proveedor, Venta, ItemVenta, Compra, ItemCompra, UserProfile
 )
+
+logger = logging.getLogger(__name__)
 
 # Inline admin for UserProfile
 class UserProfileInline(admin.StackedInline):
@@ -122,45 +126,55 @@ class ArticuloAdmin(ModelAdmin):
 
     def stock_trazabilidad_view(self, request):
         selected_ids = request.GET.getlist('ids')
-        articulos = list(
-            self.get_queryset(request)
-            .filter(pk__in=selected_ids)
-            .select_related('sede')
-            .order_by('descripcion')
-        )
-
-        selected_articles = {articulo.pk: articulo for articulo in articulos}
-        selected_article_ids = list(selected_articles)
+        articulos = []
         movimientos = []
-        for item in ItemCompra.objects.filter(
-            articulo_id__in=selected_article_ids
-        ).select_related('articulo', 'compra__proveedor').order_by('compra__fecha', 'pk'):
-            movimientos.append({
-                'fecha': item.compra.fecha,
-                'articulo': item.articulo,
-                'tipo': 'Compra',
-                'cantidad': item.cantidad,
-                'variacion': item.cantidad,
-                'referencia': f'Compra #{item.compra_id} - {item.compra.proveedor}',
-            })
+        error_message = None
 
-        for item in ItemVenta.objects.filter(
-            articulo_id__in=selected_article_ids
-        ).select_related('articulo', 'venta__usuario').order_by('venta__fecha', 'pk'):
-            movimientos.append({
-                'fecha': item.venta.fecha,
-                'articulo': item.articulo,
-                'tipo': 'Venta',
-                'cantidad': item.cantidad,
-                'variacion': -item.cantidad,
-                'referencia': f'Venta #{item.venta_id}',
-            })
+        try:
+            articulos = list(
+                self.get_queryset(request)
+                .filter(pk__in=selected_ids)
+                .select_related('sede')
+                .order_by('descripcion')
+            )
 
-        movimientos.sort(key=lambda movimiento: (movimiento['fecha'], movimiento['tipo']))
-        saldos = {articulo.pk: 0 for articulo in articulos}
-        for movimiento in movimientos:
-            saldos[movimiento['articulo'].pk] += movimiento['variacion']
-            movimiento['saldo'] = saldos[movimiento['articulo'].pk]
+            selected_article_ids = [articulo.pk for articulo in articulos]
+            for item in ItemCompra.objects.filter(
+                articulo_id__in=selected_article_ids
+            ).select_related('articulo', 'compra__proveedor').order_by('compra__fecha', 'pk'):
+                movimientos.append({
+                    'fecha': item.compra.fecha,
+                    'articulo': item.articulo,
+                    'tipo': 'Compra',
+                    'cantidad': item.cantidad,
+                    'variacion': item.cantidad,
+                    'referencia': f'Compra #{item.compra_id} - {item.compra.proveedor}',
+                })
+
+            for item in ItemVenta.objects.filter(
+                articulo_id__in=selected_article_ids
+            ).select_related('articulo', 'venta__usuario').order_by('venta__fecha', 'pk'):
+                movimientos.append({
+                    'fecha': item.venta.fecha,
+                    'articulo': item.articulo,
+                    'tipo': 'Venta',
+                    'cantidad': item.cantidad,
+                    'variacion': -item.cantidad,
+                    'referencia': f'Venta #{item.venta_id}',
+                })
+
+            movimientos.sort(key=lambda movimiento: (movimiento['fecha'], movimiento['tipo']))
+            saldos = {articulo.pk: 0 for articulo in articulos}
+            for movimiento in movimientos:
+                saldos[movimiento['articulo'].pk] += movimiento['variacion']
+                movimiento['saldo'] = saldos[movimiento['articulo'].pk]
+        except Exception as exc:
+            logger.exception(
+                'Error al mostrar la trazabilidad de stock. ids=%s user=%s',
+                selected_ids,
+                request.user,
+            )
+            error_message = f'{type(exc).__name__}: {exc}'
 
         context = {
             **self.admin_site.each_context(request),
@@ -168,6 +182,7 @@ class ArticuloAdmin(ModelAdmin):
             'articulos': articulos,
             'movimientos': movimientos,
             'selected_count': len(articulos),
+            'error_message': error_message,
             'opts': self.model._meta,
             'cl': None,
         }

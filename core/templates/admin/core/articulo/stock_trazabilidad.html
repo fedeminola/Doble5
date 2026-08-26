@@ -11,6 +11,15 @@
 {% block content %}
 <h1>Trazabilidad de stock</h1>
 
+{% if error_message %}
+<div class="messagelist">
+    <div class="error">
+        No se pudo cargar la trazabilidad.<br>
+        <strong>Error:</strong> {{ error_message }}
+    </div>
+</div>
+{% endif %}
+
 {% if articulos %}
 <p>Artículos seleccionados: {{ selected_count }}</p>
 <table>
