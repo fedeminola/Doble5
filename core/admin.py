@@ -1,7 +1,6 @@
 import logging
 
 from django.contrib import admin
-from django.contrib.admin.helpers import ACTION_CHECKBOX_NAME
 from django.http import HttpResponse, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
@@ -109,7 +108,9 @@ class ArticuloAdmin(ModelAdmin):
 
     @admin.action(description='Ver trazabilidad de stock de los artículos seleccionados')
     def stock_trazabilidad(self, request, queryset):
-        selected_ids = request.POST.getlist(ACTION_CHECKBOX_NAME)
+        # Usar el queryset que entrega el admin (compatible con Unfold),
+        # en lugar de depender del nombre del checkbox del formulario.
+        selected_ids = list(queryset.values_list('pk', flat=True))
         url = reverse('admin:core_articulo_stock_trazabilidad')
         query_string = urlencode({'ids': selected_ids}, doseq=True)
         return HttpResponseRedirect(f'{url}?{query_string}')
