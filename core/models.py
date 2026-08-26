@@ -133,6 +133,9 @@ class Caja(models.Model):
     
     abierta = models.BooleanField(default=True)
 
+    class Meta:
+        unique_together = ('fecha', 'sede', 'tipo')
+
     def __str__(self):
         return f"Caja {self.get_tipo_display()} de {self.sede.nombre} - {self.fecha}"
 

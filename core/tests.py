@@ -75,16 +75,10 @@ class StockTrazabilidadTests(TestCase):
             },
         )
 
-        self.assertRedirects(
-            response,
-            reverse('admin:core_articulo_stock_trazabilidad')
-            + f'?ids={self.articulo.pk}&ids={self.otro_articulo.pk}',
-        )
-
-        trace_response = self.client.get(response.url)
-        self.assertEqual(trace_response.status_code, 200)
-        self.assertContains(trace_response, 'Gaseosa')
-        self.assertContains(trace_response, 'Compra #')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['Content-Type'], 'application/vnd.ms-excel')
+        self.assertIn('trazabilidad_stock.xls', response['Content-Disposition'])
+        self.assertGreater(len(response.content), 0)
 
 
 class TurnoTimezoneTests(TestCase):

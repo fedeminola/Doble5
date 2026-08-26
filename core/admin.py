@@ -1,11 +1,9 @@
 import logging
 
 from django.contrib import admin
+from django.contrib import messages
 from django.http import HttpResponse, HttpResponseRedirect
-from django.template.response import TemplateResponse
-from django.urls import path, reverse
-from django.utils.html import escape
-from django.utils.http import urlencode
+from django.urls import reverse
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.contrib.auth.models import User
 from unfold.admin import ModelAdmin
@@ -108,39 +106,15 @@ class ArticuloAdmin(ModelAdmin):
 
     @admin.action(description='Ver trazabilidad de stock de los artículos seleccionados')
     def stock_trazabilidad(self, request, queryset):
-        # Usar el queryset que entrega el admin (compatible con Unfold),
-        # en lugar de depender del nombre del checkbox del formulario.
         selected_ids = list(queryset.values_list('pk', flat=True))
-        url = reverse('admin:core_articulo_stock_trazabilidad')
-        query_string = urlencode({'ids': selected_ids}, doseq=True)
-        return HttpResponseRedirect(f'{url}?{query_string}')
-
-    def get_urls(self):
-        urls = super().get_urls()
-        custom_urls = [
-            path(
-                'stock-trazabilidad/',
-                self.admin_site.admin_view(self.stock_trazabilidad_view),
-                name='stock_trazabilidad',
-            ),
-        ]
-        return custom_urls + urls
-
-    def stock_trazabilidad_view(self, request):
-        selected_ids = request.GET.getlist('ids')
-        articulos = []
-        movimientos = []
-        error_message = None
-
         try:
             articulos = list(
-                self.get_queryset(request)
-                .filter(pk__in=selected_ids)
-                .select_related('sede')
+                queryset.select_related('sede')
                 .order_by('descripcion')
             )
 
             selected_article_ids = [articulo.pk for articulo in articulos]
+            movimientos = []
             for item in ItemCompra.objects.filter(
                 articulo_id__in=selected_article_ids
             ).select_related('articulo', 'compra__proveedor').order_by('compra__fecha', 'pk'):
@@ -170,43 +144,59 @@ class ArticuloAdmin(ModelAdmin):
             for movimiento in movimientos:
                 saldos[movimiento['articulo'].pk] += movimiento['variacion']
                 movimiento['saldo'] = saldos[movimiento['articulo'].pk]
-        except Exception as exc:
-            logger.exception(
-                'Error al mostrar la trazabilidad de stock. ids=%s user=%s',
-                selected_ids,
-                request.user,
-            )
-            error_message = f'{type(exc).__name__}: {exc}'
 
-        context = {
-            **self.admin_site.each_context(request),
-            'title': 'Trazabilidad de stock',
-            'articulos': articulos,
-            'movimientos': movimientos,
-            'selected_count': len(articulos),
-            'error_message': error_message,
-            'opts': self.model._meta,
-            'cl': None,
-        }
-        try:
-            response = TemplateResponse(
-                request, 'admin/core/articulo/stock_trazabilidad.html', context
+            import tablib
+
+            resumen = tablib.Dataset(
+                headers=('ID', 'Artículo', 'Sede', 'Stock actual', 'Stock mínimo'),
+                title='Resumen',
             )
-            return response.render()
+            for articulo in articulos:
+                resumen.append((
+                    articulo.pk,
+                    articulo.descripcion,
+                    articulo.sede.nombre,
+                    articulo.stock,
+                    articulo.stock_minimo,
+                ))
+
+            detalle = tablib.Dataset(
+                headers=(
+                    'Fecha', 'Artículo', 'Sede', 'Movimiento', 'Cantidad',
+                    'Variación', 'Referencia', 'Saldo acumulado',
+                ),
+                title='Movimientos',
+            )
+            for movimiento in movimientos:
+                detalle.append((
+                    movimiento['fecha'],
+                    movimiento['articulo'].descripcion,
+                    movimiento['articulo'].sede.nombre,
+                    movimiento['tipo'],
+                    movimiento['cantidad'],
+                    movimiento['variacion'],
+                    movimiento['referencia'],
+                    movimiento['saldo'],
+                ))
+
+            book = tablib.Databook([resumen, detalle])
+            response = HttpResponse(
+                book.export('xls'),
+                content_type='application/vnd.ms-excel',
+            )
+            response['Content-Disposition'] = 'attachment; filename="trazabilidad_stock.xls"'
+            return response
         except Exception as exc:
             logger.exception(
-                'Error renderizando la trazabilidad de stock. ids=%s user=%s',
+                'Error al exportar la trazabilidad de stock. ids=%s user=%s',
                 selected_ids,
                 request.user,
             )
-            return HttpResponse(
-                '<h1>Error en trazabilidad de stock</h1>'
-                '<p><strong>Tipo:</strong> '
-                f'{escape(type(exc).__name__)}</p>'
-                '<p><strong>Detalle:</strong> '
-                f'{escape(str(exc))}</p>',
-                status=500,
+            messages.error(
+                request,
+                f'No se pudo exportar la trazabilidad: {type(exc).__name__}: {exc}',
             )
+            return HttpResponseRedirect(reverse('admin:core_articulo_changelist'))
 
 admin.site.register(Sede, ModelAdmin)
 admin.site.register(Cancha, ModelAdmin)
