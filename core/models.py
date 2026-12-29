@@ -4,6 +4,7 @@ from django.dispatch import receiver
 from django.db.models.signals import post_save, m2m_changed, post_delete
 from django.utils import timezone
 from decimal import Decimal
+from .jornada import fecha_jornada
 
 class Sede(models.Model):
     nombre = models.CharField(max_length=100, unique=True)
@@ -61,23 +62,21 @@ class Turno(models.Model):
         )
         return f"Turno en {self.cancha} - {fecha_hora.strftime('%d/%m %H:%M')}"
 
+    def tiene_pagos_rendidos(self):
+        """Indica si tiene movimientos en una caja cerrada, que ya no deben modificarse."""
+        return MovimientoCaja.objects.filter(turno=self, caja__abierta=False).exists()
+
     def save(self, *args, **kwargs):
         user = kwargs.pop('user', None)
         super().save(*args, **kwargs)
         
         if self.estado == 'ocupado' and user:
+            if self.tiene_pagos_rendidos():
+                return
             try:
-                fecha_turno = (
-                    timezone.localtime(
-                        self.fecha_hora_inicio,
-                        timezone.get_default_timezone(),
-                    ).date()
-                    if timezone.is_aware(self.fecha_hora_inicio)
-                    else self.fecha_hora_inicio.date()
-                )
                 caja = Caja.objects.get(
                     sede=self.cancha.sede,
-                    fecha=fecha_turno,
+                    fecha=fecha_jornada(self.fecha_hora_inicio),
                     abierta=True,
                     tipo='CANCHA',
                 )
@@ -207,6 +206,46 @@ class Articulo(models.Model):
     def __str__(self):
         return self.descripcion
 
+    def corregir_stock(self, stock_nuevo, usuario):
+        """
+        Lleva el stock a un valor absoluto y registra la corrección.
+        Devuelve la CorreccionStock creada, o None si el stock ya era ese.
+        """
+        with transaction.atomic():
+            articulo = Articulo.objects.select_for_update().get(pk=self.pk)
+            self.stock = stock_nuevo
+            if articulo.stock == stock_nuevo:
+                return None
+            correccion = CorreccionStock.objects.create(
+                articulo=articulo,
+                usuario=usuario,
+                stock_anterior=articulo.stock,
+                stock_nuevo=stock_nuevo,
+            )
+            articulo.stock = stock_nuevo
+            articulo.save(update_fields=['stock'])
+            return correccion
+
+class CorreccionStock(models.Model):
+    """Movimiento que registra un ajuste manual del stock de un artículo."""
+    articulo = models.ForeignKey(Articulo, on_delete=models.CASCADE)
+    fecha = models.DateTimeField(auto_now_add=True)
+    usuario = models.ForeignKey(User, on_delete=models.PROTECT)
+    stock_anterior = models.IntegerField()
+    stock_nuevo = models.IntegerField()
+    descripcion = models.CharField(max_length=255, default='Corrección de stock')
+
+    class Meta:
+        verbose_name = "Corrección de stock"
+        verbose_name_plural = "Correcciones de stock"
+
+    @property
+    def variacion(self):
+        return self.stock_nuevo - self.stock_anterior
+
+    def __str__(self):
+        return f"{self.descripcion}: {self.articulo} ({self.stock_anterior} → {self.stock_nuevo})"
+
 class Proveedor(models.Model):
     nombre = models.CharField(max_length=200, unique=True)
 
@@ -215,7 +254,7 @@ class Proveedor(models.Model):
 
 class Venta(models.Model):
     caja = models.ForeignKey(Caja, on_delete=models.PROTECT, limit_choices_to={'tipo': 'BUFET', 'abierta': True})
-    fecha = models.DateTimeField(auto_now_add=True)
+    fecha = models.DateTimeField(default=timezone.now)
     usuario = models.ForeignKey(User, on_delete=models.PROTECT)
     total = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     monto_efectivo = models.DecimalField(max_digits=10, decimal_places=2, default=0)

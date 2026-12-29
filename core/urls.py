@@ -19,6 +19,7 @@ urlpatterns = [
     path('ventas/registrar/', views.registrar_venta, name='registrar_venta'),
     path('compras/registrar/', views.registrar_compra, name='registrar_compra'),
     path('egresos/registrar/', views.registrar_egreso, name='registrar_egreso'),
+    path('stock/corregir/', views.corregir_stock, name='corregir_stock'),
     
     # API para autocomplete
     path('api/buscar-articulos/', views.buscar_articulos, name='buscar_articulos'),

@@ -7,9 +7,24 @@
         <div class="col-md-6">
             <div class="card shadow">
                 <div class="card-header bg-danger text-white">
-                    <h3 class="mb-0">Cerrar Caja {{ caja.get_tipo_display }}</h3>
+                    <h3 class="mb-0">Cerrar Caja ({{ tipo_caja }})</h3>
                 </div>
                 <div class="card-body">
+                    {% if cajas_abiertas|length > 1 %}
+                        <form method="get" class="mb-4">
+                            <input type="hidden" name="sede" value="{{ sede_id }}">
+                            <input type="hidden" name="tipo" value="{{ tipo_caja }}">
+                            <input type="hidden" name="next" value="{{ next_url }}">
+                            <label for="fecha" class="form-label fw-bold">Hay varias cajas abiertas. ¿Cuál querés cerrar?</label>
+                            <select name="fecha" id="fecha" class="form-select" onchange="if (this.value) this.form.submit()">
+                                {% if not caja %}<option value="" selected>Elegir fecha...</option>{% endif %}
+                                {% for abierta in cajas_abiertas %}
+                                    <option value="{{ abierta.fecha|date:'Y-m-d' }}" {% if abierta.pk == caja.pk %}selected{% endif %}>{{ abierta.fecha|date:"d/m/Y" }}</option>
+                                {% endfor %}
+                            </select>
+                        </form>
+                    {% endif %}
+                    {% if caja %}
                     <div class="mb-4">
                         <p class="mb-1"><strong>Sede:</strong> {{ caja.sede.nombre }}</p>
                         <p class="mb-1"><strong>Fecha de Apertura:</strong> {{ caja.fecha }}</p>
@@ -26,6 +41,7 @@
                     <form method="post">
                         {% csrf_token %}
                         <input type="hidden" name="next" value="{{ next_url }}">
+                        <input type="hidden" name="fecha" value="{{ caja.fecha|date:'Y-m-d' }}">
                         <div class="mb-3">
                             <label for="monto_final_real" class="form-label fw-bold">Monto Final Real (Efectivo Contado):</label>
                             <div class="input-group">
@@ -39,6 +55,9 @@
                             <a href="{{ next_url }}" class="btn btn-secondary">Cancelar</a>
                         </div>
                     </form>
+                    {% else %}
+                        <a href="{{ next_url }}" class="btn btn-secondary">Cancelar</a>
+                    {% endif %}
                 </div>
             </div>
         </div>

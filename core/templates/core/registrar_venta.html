@@ -13,21 +13,36 @@
                 <a href="{% url 'cerrar_caja' %}?tipo=BUFET&sede={{ sede.id }}&next={% url 'registrar_venta' %}" class="btn btn-danger">Cerrar Caja Buffet</a>
             </div>
             <hr>
-            {% if not caja_abierta %}
+            {% if fechas_con_caja %}
+                <div class="alert alert-info py-2">
+                    <i class="bi bi-info-circle-fill me-2"></i>
+                    Cajas de buffet abiertas en <strong>{{ sede.nombre }}</strong>:
+                    {% for fecha in fechas_con_caja %}<strong>{{ fecha|date:"d/m/Y" }}</strong>{% if not forloop.last %}, {% endif %}{% endfor %}.
+                </div>
+            {% else %}
                 <div class="alert alert-warning" role="alert">
                     <i class="bi bi-exclamation-triangle-fill me-2"></i>
                     No hay una caja de buffet abierta para la sede <strong>{{ sede.nombre }}</strong>. Por favor, abra una caja para poder registrar ventas.
                 </div>
-            {% else %}
-                <div class="alert alert-info py-2">
-                    <i class="bi bi-info-circle-fill me-2"></i>
-                    Ventas para la caja de <strong>{{ caja_abierta.sede.nombre }}</strong> del día <strong>{{ caja_abierta.fecha }}</strong>.
-                </div>
+            {% endif %}
 
                 <form method="post">
                     {% csrf_token %}
-                    {{ form.caja }}
                     {{ form.usuario }}
+
+                    <div class="row mb-4">
+                        <div class="col-md-4">
+                            <label for="{{ form.fecha_venta.id_for_label }}" class="form-label fw-bold">{{ form.fecha_venta.label }}</label>
+                            {{ form.fecha_venta }}
+                        </div>
+                        {% if form.fecha_venta.errors %}
+                            <div class="col-12 mt-2">
+                                {% for error in form.fecha_venta.errors %}
+                                    <div class="alert alert-danger mb-0" role="alert">{{ error }}</div>
+                                {% endfor %}
+                            </div>
+                        {% endif %}
+                    </div>
 
                     <h5 class="mb-3">Artículos</h5>
                     <div id="item-formset">
@@ -87,12 +102,11 @@
                     </div>
 
                     <div class="mt-4 border-top pt-3">
-                        <button type="submit" class="btn btn-success px-5 shadow-sm" {% if not caja_abierta %}disabled{% endif %}>
+                        <button type="submit" class="btn btn-success px-5 shadow-sm">
                             <i class="bi bi-check-circle"></i> Registrar Venta
                         </button>
                     </div>
                 </form>
-            {% endif %}
         </div>
     </div>
 </div>

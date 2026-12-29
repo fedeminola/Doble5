@@ -11,7 +11,8 @@ from unfold.admin import ModelAdmin
 from .models import (
     Sede, Cancha, Cliente, Turno, Caja, MovimientoCaja,
     ClientePublicidad, ContratoPublicidad, Notificacion, Configuracion,
-    Articulo, Proveedor, Venta, ItemVenta, Compra, ItemCompra, UserProfile
+    Articulo, Proveedor, Venta, ItemVenta, Compra, ItemCompra, UserProfile,
+    CorreccionStock
 )
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,12 @@ class TurnoAdmin(ModelAdmin):
     def save_model(self, request, obj, form, change):
         obj.save(user=request.user)
 
+    def has_delete_permission(self, request, obj=None):
+        # También cubre el borrado masivo y el borrado en cascada desde una cancha.
+        if obj is not None and obj.tiene_pagos_rendidos():
+            return False
+        return super().has_delete_permission(request, obj)
+
 class MovimientoCajaAdmin(ModelAdmin):
     list_display = ('caja', 'tipo', 'metodo_pago', 'monto', 'usuario', 'descripcion')
     list_filter = ('caja__sede', 'caja__tipo', 'tipo', 'metodo_pago', 'usuario')
@@ -93,7 +100,7 @@ class VentaAdmin(ModelAdmin):
     list_display = ('id', 'fecha', 'caja', 'usuario', 'total')
     list_filter = ('fecha', 'caja__sede', 'usuario')
     search_fields = ('id', 'cliente__nombre', 'cliente__apellido')
-    readonly_fields = ('total',)
+    readonly_fields = ('fecha', 'total')
 
 class ItemCompraInline(admin.TabularInline):
     model = ItemCompra
@@ -150,8 +157,30 @@ class ArticuloAdmin(ModelAdmin):
                     'referencia': f'Venta #{item.venta_id}',
                 })
 
+            for correccion in CorreccionStock.objects.filter(
+                articulo_id__in=selected_article_ids
+            ).select_related('articulo', 'usuario').order_by('fecha', 'pk'):
+                movimientos.append({
+                    'fecha': _excel_datetime(correccion.fecha),
+                    'articulo': correccion.articulo,
+                    'tipo': correccion.descripcion,
+                    'cantidad': abs(correccion.variacion),
+                    'variacion': correccion.variacion,
+                    'referencia': (
+                        f'Corrección #{correccion.pk} - '
+                        f'{correccion.stock_anterior} → {correccion.stock_nuevo} '
+                        f'({correccion.usuario})'
+                    ),
+                })
+
             movimientos.sort(key=lambda movimiento: (movimiento['fecha'], movimiento['tipo']))
-            saldos = {articulo.pk: 0 for articulo in articulos}
+            # Puede haber stock sin movimiento que lo respalde (ediciones antiguas de
+            # ventas y compras no lo ajustaban). Esa diferencia se toma como saldo
+            # inicial para que el saldo final coincida siempre con el stock actual.
+            saldos = {articulo.pk: articulo.stock for articulo in articulos}
+            for movimiento in movimientos:
+                saldos[movimiento['articulo'].pk] -= movimiento['variacion']
+            saldos_iniciales = dict(saldos)
             for movimiento in movimientos:
                 saldos[movimiento['articulo'].pk] += movimiento['variacion']
                 movimiento['saldo'] = saldos[movimiento['articulo'].pk]
@@ -159,7 +188,10 @@ class ArticuloAdmin(ModelAdmin):
             import tablib
 
             resumen = tablib.Dataset(
-                headers=('ID', 'Artículo', 'Sede', 'Stock actual', 'Stock mínimo'),
+                headers=(
+                    'ID', 'Artículo', 'Sede', 'Stock actual', 'Stock mínimo',
+                    'Saldo inicial',
+                ),
                 title='Resumen',
             )
             for articulo in articulos:
@@ -169,6 +201,7 @@ class ArticuloAdmin(ModelAdmin):
                     articulo.sede.nombre,
                     articulo.stock,
                     articulo.stock_minimo,
+                    saldos_iniciales[articulo.pk],
                 ))
 
             detalle = tablib.Dataset(

@@ -9,6 +9,15 @@
                     <h4 class="mb-0">Abrir Caja ({{ tipo_caja }})</h4>
                 </div>
                 <div class="card-body">
+                    {% if caja_sin_cerrar %}
+                        <div class="alert alert-warning">
+                            La caja del día <strong>{{ caja_sin_cerrar.fecha|date:"d/m/Y" }}</strong> de la sede
+                            <strong>{{ selected_sede.nombre }}</strong> sigue abierta. Tenés que cerrarla antes de abrir una nueva.
+                            <div class="mt-2">
+                                <a href="{% url 'cerrar_caja' %}?sede={{ selected_sede.id }}&tipo={{ tipo_caja }}&fecha={{ caja_sin_cerrar.fecha|date:'Y-m-d' }}&next={{ next_url|urlencode }}" class="btn btn-danger btn-sm">Cerrar caja del {{ caja_sin_cerrar.fecha|date:"d/m/Y" }}</a>
+                            </div>
+                        </div>
+                    {% endif %}
                     <form method="post">
                         {% csrf_token %}
                         <input type="hidden" name="tipo" value="{{ tipo_caja }}">
@@ -24,6 +33,8 @@
                                 {% endfor %}
                             </select>
                         </div>
+
+                        <p>La caja se abrirá con fecha <strong>{{ jornada|date:"d/m/Y" }}</strong>.</p>
 
                         <div class="mb-3">
                             <label for="monto_inicial" class="form-label fw-bold">Monto Inicial</label>

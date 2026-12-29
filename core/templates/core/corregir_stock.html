@@ -1,0 +1,121 @@
+{% extends "core/base.html" %}
+
+{% block content %}
+<div class="container mt-2">
+    <div class="card shadow-sm">
+        <div class="card-header bg-primary text-white">
+            <h3 class="card-title mb-0">Corregir Stock</h3>
+        </div>
+        <div class="card-body">
+            <form method="get" class="row g-2 mb-3">
+                <div class="col-md-4">
+                    <label for="sede" class="form-label fw-bold">Sede</label>
+                    <select name="sede" id="sede" class="form-select" onchange="this.form.submit()">
+                        {% for sede in sedes %}
+                            <option value="{{ sede.id }}" {% if sede.id == selected_sede.id %}selected{% endif %}>{{ sede.nombre }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </form>
+
+            <div class="alert alert-info py-2">
+                Completá el nuevo stock solo en los artículos que quieras corregir. Los que queden vacíos no se modifican.
+                Cada cambio queda registrado como "Corrección de stock" en la trazabilidad.
+            </div>
+
+            {% if form.articulos %}
+                <form method="post" action="{% url 'corregir_stock' %}?sede={{ selected_sede.id }}" id="stock-form">
+                    {% csrf_token %}
+
+                    <div class="row g-2 mb-3 align-items-end">
+                        <div class="col-md-4">
+                            <label for="buscar" class="form-label small">Buscar artículo</label>
+                            <input type="search" id="buscar" class="form-control form-control-sm" autocomplete="off">
+                        </div>
+                        <div class="col-md-3">
+                            <label for="valor-todos" class="form-label small">Mismo valor para los artículos visibles</label>
+                            <input type="number" id="valor-todos" class="form-control form-control-sm" min="0" value="0">
+                        </div>
+                        <div class="col-md-5">
+                            <button type="button" id="completar" class="btn btn-outline-secondary btn-sm">Completar</button>
+                            <button type="button" id="limpiar" class="btn btn-outline-secondary btn-sm">Limpiar todo</button>
+                        </div>
+                    </div>
+
+                    <div class="table-responsive">
+                        <table class="table table-sm table-hover align-middle">
+                            <thead>
+                                <tr>
+                                    <th>Artículo</th>
+                                    <th class="text-end">Stock actual</th>
+                                    <th style="width: 14rem;">Nuevo stock</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {% for articulo, campo in form.filas %}
+                                    <tr class="fila-articulo" data-nombre="{{ articulo.descripcion }}">
+                                        <td>{{ articulo.descripcion }}</td>
+                                        <td class="text-end{% if articulo.stock < 0 %} text-danger fw-bold{% endif %}">{{ articulo.stock }}</td>
+                                        <td>
+                                            {{ campo }}
+                                            {% for error in campo.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+                                        </td>
+                                    </tr>
+                                {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <button type="submit" class="btn btn-success px-5">Guardar correcciones</button>
+                    <a href="{% url 'admin:core_articulo_changelist' %}" class="btn btn-secondary">Volver a Artículos</a>
+                </form>
+            {% else %}
+                <p class="mb-0">No hay artículos cargados para esta sede.</p>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+{% if form.articulos %}
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    const filas = Array.from(document.querySelectorAll('.fila-articulo'));
+    const inputs = filas.map(fila => fila.querySelector('.stock-input'));
+    const buscar = document.getElementById('buscar');
+
+    function filtrar() {
+        const texto = buscar.value.trim().toLowerCase();
+        filas.forEach(fila => {
+            fila.hidden = !fila.dataset.nombre.toLowerCase().includes(texto);
+        });
+    }
+
+    buscar.addEventListener('input', filtrar);
+    buscar.addEventListener('keydown', e => {
+        // Enter en el buscador no debe enviar el formulario.
+        if (e.key === 'Enter') e.preventDefault();
+    });
+
+    document.getElementById('completar').addEventListener('click', () => {
+        const valor = document.getElementById('valor-todos').value;
+        filas.forEach((fila, i) => { if (!fila.hidden) inputs[i].value = valor; });
+    });
+    document.getElementById('limpiar').addEventListener('click', () => {
+        inputs.forEach(input => { input.value = ''; });
+    });
+
+    document.getElementById('stock-form').addEventListener('submit', e => {
+        const cantidad = inputs.filter(input => input.value !== '').length;
+        if (!cantidad) {
+            e.preventDefault();
+            alert('No completaste ningún stock nuevo.');
+        } else if (!confirm(`Se va a corregir el stock de ${cantidad} artículo(s). ¿Continuar?`)) {
+            e.preventDefault();
+        }
+    });
+});
+</script>
+{% endif %}
+{% endblock %}

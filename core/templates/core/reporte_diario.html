@@ -10,6 +10,7 @@
             <h3 class="mb-0">Reporte Diario</h3>
             <form method="get" class="d-flex align-items-center gap-2">
                 <input type="date" name="date" class="form-control form-control-sm" value="{{ selected_date_str }}">
+                {% include "core/_select_sede.html" %}
                 <select name="tipo_caja" class="form-select form-select-sm">
                     {% for tipo_val, tipo_nom in tipos_caja %}
                         <option value="{{ tipo_val }}" {% if tipo_val == tipo_caja %}selected{% endif %}>{{ tipo_nom }}</option>
@@ -27,8 +28,8 @@
                     </div>
                     <div class="col-md-6 text-md-end">
                         <div class="btn-group">
-                            <a href="{% url 'export_reporte_diario_csv' %}?date={{ selected_date_str }}&tipo_caja={{ tipo_caja }}" class="btn btn-outline-success">Exportar CSV</a>
-                            <a href="{% url 'export_reporte_diario_csv' %}?date={{ selected_date_str }}&tipo_caja={{ tipo_caja }}&format=xls" class="btn btn-outline-success">Exportar Excel</a>
+                            <a href="{% url 'export_reporte_diario_csv' %}?date={{ selected_date_str }}&tipo_caja={{ tipo_caja }}&sede={{ selected_sede.id }}" class="btn btn-outline-success">Exportar CSV</a>
+                            <a href="{% url 'export_reporte_diario_csv' %}?date={{ selected_date_str }}&tipo_caja={{ tipo_caja }}&sede={{ selected_sede.id }}&format=xls" class="btn btn-outline-success">Exportar Excel</a>
                         </div>
                     </div>
                 </div>
@@ -85,7 +86,7 @@
                     </div>
                 </div>
             {% else %}
-                <div class="alert alert-info">No se encontró una caja de tipo <strong>{{ tipo_caja }}</strong> para la fecha seleccionada.</div>
+                <div class="alert alert-info">No se encontró una caja de tipo <strong>{{ tipo_caja }}</strong> para la fecha seleccionada en la sede <strong>{{ selected_sede.nombre }}</strong>.</div>
             {% endif %}
         </div>
     </div>

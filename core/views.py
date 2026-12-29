@@ -1,6 +1,8 @@
+import calendar
 import csv
 import pytz
-from django.http import HttpResponse, JsonResponse
+from django.conf import settings
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.utils import timezone
@@ -11,27 +13,46 @@ from .models import (
     Caja, MovimientoCaja, Notificacion, Sede, Cancha, Turno, Cliente,
     Configuracion, Articulo, Venta, ItemVenta, Compra, ItemCompra, Proveedor, UserProfile
 )
-from .forms import VentaForm, ItemVentaFormSet, CompraForm, ItemCompraFormSet, EgresoForm
+from .forms import (
+    VentaForm, ItemVentaFormSet, CompraForm, ItemCompraFormSet, EgresoForm,
+    CorreccionStockForm
+)
 from django.contrib.admin.models import LogEntry, ADDITION, CHANGE, DELETION
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.auth.models import User
 from decimal import Decimal
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from collections import defaultdict
 from .decorators import group_required, group_forbidden
+from .jornada import fecha_jornada, horas_turnos, limites_jornadas, momento_en_jornada
 from django.urls import reverse
+from django.utils.text import slugify
 
 
 # --- Vistas de Reportes y Exportación ---
 
-MOVIMIENTOS_HEADERS = ('ID', 'Usuario', 'Tipo', 'Método Pago', 'Monto', 'Descripción', 'Turno/Venta ID')
+MOVIMIENTOS_HEADERS = ('ID', 'Usuario', 'Tipo', 'Método Pago', 'Monto', 'Descripción', 'Turno/Venta ID', 'Sede')
 
 
-def _local_day_bounds(day):
-    """Devuelve el inicio y fin de un día en la zona horaria configurada."""
-    local_timezone = timezone.get_current_timezone()
-    start = timezone.make_aware(datetime.combine(day, time.min), local_timezone)
-    return start, start + timedelta(days=1)
+def _sede_seleccionada(request):
+    """Devuelve la sede del parámetro ?sede=, o None si no se indicó ninguna."""
+    sede_id = request.GET.get('sede', '')
+    if not sede_id:
+        return None
+    if not sede_id.isdigit():
+        raise Http404("Sede inválida")
+    return get_object_or_404(Sede, id=sede_id)
+
+
+def _sede_por_defecto(user):
+    """Sede del usuario o, si no tiene, la primera por nombre."""
+    perfil = UserProfile.objects.filter(user=user).select_related('sede').first()
+    return (perfil.sede if perfil else None) or Sede.objects.order_by('nombre').first()
+
+
+def _sufijo_sede(sede):
+    """Parte del nombre de archivo que identifica la sede exportada."""
+    return slugify(sede.nombre) or sede.id if sede else 'todas'
 
 
 def _movimientos_dataset(movimientos, tablib):
@@ -54,6 +75,7 @@ def _movimientos_dataset(movimientos, tablib):
                 mov.monto,
                 mov.descripcion,
                 ref_id,
+                mov.caja.sede.nombre,
             )
         )
     return movimientos_sheet
@@ -72,7 +94,8 @@ def export_reporte_diario_csv(request):
         selected_date = timezone.localtime(timezone.now()).date()
         selected_date_str = selected_date.strftime('%Y-%m-%d')
 
-    caja = Caja.objects.filter(fecha=selected_date, tipo=tipo_caja).first()
+    selected_sede = _sede_seleccionada(request) or _sede_por_defecto(request.user)
+    caja = Caja.objects.filter(sede=selected_sede, fecha=selected_date, tipo=tipo_caja).first()
 
     if not caja:
         messages.error(request, "No se encontró una caja para la fecha y tipo seleccionados.")
@@ -92,15 +115,13 @@ def export_reporte_diario_csv(request):
     dataset.append((caja.fecha, caja.sede.nombre, caja.get_tipo_display(), caja.monto_inicial, ingresos_efectivo, ingresos_banco, total_ingresos, total_egresos, balance_final))
 
     if export_format == 'xls':
-        movimientos = MovimientoCaja.objects.filter(caja=caja).select_related(
-            'usuario', 'turno', 'venta', 'compra'
-        ).order_by('id')
+        movimientos = MovimientoCaja.objects.filter(caja=caja).select_related('usuario', 'turno', 'venta', 'compra', 'caja__sede').order_by('id')
         book = tablib.Databook([dataset, _movimientos_dataset(movimientos, tablib)])
         response = HttpResponse(book.export('xls'), content_type='application/vnd.ms-excel')
-        response['Content-Disposition'] = f'attachment; filename="reporte_diario_{selected_date_str}_{tipo_caja}.xls"'
+        response['Content-Disposition'] = f'attachment; filename="reporte_diario_{selected_date_str}_{tipo_caja}_{_sufijo_sede(selected_sede)}.xls"'
     else: # CSV
         response = HttpResponse(dataset.export('csv'), content_type='text/csv')
-        response['Content-Disposition'] = f'attachment; filename="reporte_diario_{selected_date_str}_{tipo_caja}.csv"'
+        response['Content-Disposition'] = f'attachment; filename="reporte_diario_{selected_date_str}_{tipo_caja}_{_sufijo_sede(selected_sede)}.csv"'
 
     return response
 
@@ -114,30 +135,34 @@ def export_reporte_mensual_csv(request):
     selected_year = int(request.GET.get('year', today.year))
     tipo_caja = request.GET.get('tipo_caja', 'CANCHA')
 
-    headers = ('Mes', 'Año', 'Tipo Caja', 'Ingresos Efectivo', 'Ingresos Banco', 'Total Ingresos', 'Total Egresos', 'Ganancia/Pérdida')
+    headers = ('Mes', 'Año', 'Tipo Caja', 'Ingresos Efectivo', 'Ingresos Banco', 'Total Ingresos', 'Total Egresos', 'Ganancia/Pérdida', 'Sede')
     data = tablib.Dataset(headers=headers)
 
-    ingresos_efectivo = MovimientoCaja.objects.filter(caja__fecha__month=selected_month, caja__fecha__year=selected_year, caja__tipo=tipo_caja, tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
-    ingresos_banco = MovimientoCaja.objects.filter(caja__fecha__month=selected_month, caja__fecha__year=selected_year, caja__tipo=tipo_caja, tipo='ingreso', metodo_pago='banco').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
+    selected_sede = _sede_seleccionada(request)
+    base_query = MovimientoCaja.objects.filter(
+        caja__fecha__month=selected_month, caja__fecha__year=selected_year, caja__tipo=tipo_caja
+    )
+    if selected_sede:
+        base_query = base_query.filter(caja__sede=selected_sede)
+
+    ingresos_efectivo = base_query.filter(tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
+    ingresos_banco = base_query.filter(tipo='ingreso', metodo_pago='banco').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
     total_ingresos = ingresos_efectivo + ingresos_banco
-    total_egresos = MovimientoCaja.objects.filter(caja__fecha__month=selected_month, caja__fecha__year=selected_year, caja__tipo=tipo_caja, tipo='egreso').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
+    total_egresos = base_query.filter(tipo='egreso').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
     ganancia = total_ingresos - total_egresos
 
-    data.append((selected_month, selected_year, tipo_caja, ingresos_efectivo, ingresos_banco, total_ingresos, total_egresos, ganancia))
+    data.append((selected_month, selected_year, tipo_caja, ingresos_efectivo, ingresos_banco, total_ingresos, total_egresos, ganancia,
+                 selected_sede.nombre if selected_sede else 'Todas'))
 
     export_format = request.GET.get('format', 'csv')
     if export_format == 'xls':
-        movimientos = MovimientoCaja.objects.filter(
-            caja__fecha__month=selected_month,
-            caja__fecha__year=selected_year,
-            caja__tipo=tipo_caja,
-        ).select_related('usuario', 'turno', 'venta', 'compra').order_by('id')
+        movimientos = base_query.select_related('usuario', 'turno', 'venta', 'compra', 'caja__sede').order_by('id')
         book = tablib.Databook([data, _movimientos_dataset(movimientos, tablib)])
         response = HttpResponse(book.export('xls'), content_type='application/vnd.ms-excel')
-        response['Content-Disposition'] = f'attachment; filename="reporte_mensual_{selected_year}_{selected_month}_{tipo_caja}.xls"'
+        response['Content-Disposition'] = f'attachment; filename="reporte_mensual_{selected_year}_{selected_month}_{tipo_caja}_{_sufijo_sede(selected_sede)}.xls"'
     else:
         response = HttpResponse(data.export('csv'), content_type='text/csv')
-        response['Content-Disposition'] = f'attachment; filename="reporte_mensual_{selected_year}_{selected_month}_{tipo_caja}.csv"'
+        response['Content-Disposition'] = f'attachment; filename="reporte_mensual_{selected_year}_{selected_month}_{tipo_caja}_{_sufijo_sede(selected_sede)}.csv"'
 
     return response
 
@@ -161,9 +186,12 @@ def export_reporte_semanal_csv(request):
 
     start_week = selected_date - timedelta(days=selected_date.weekday())
     end_week = start_week + timedelta(days=6)
+    selected_sede = _sede_seleccionada(request)
     base_query = MovimientoCaja.objects.filter(
         caja__fecha__range=[start_week, end_week], caja__tipo=tipo_caja
     )
+    if selected_sede:
+        base_query = base_query.filter(caja__sede=selected_sede)
 
     ingresos_efectivo = base_query.filter(
         tipo='ingreso', metodo_pago='efectivo'
@@ -179,25 +207,24 @@ def export_reporte_semanal_csv(request):
 
     headers = (
         'Desde', 'Hasta', 'Tipo Caja', 'Ingresos Efectivo', 'Ingresos Banco',
-        'Total Ingresos', 'Total Egresos', 'Ganancia/Pérdida'
+        'Total Ingresos', 'Total Egresos', 'Ganancia/Pérdida', 'Sede'
     )
     data = tablib.Dataset(headers=headers, title='Resumen')
     data.append((start_week, end_week, tipo_caja, ingresos_efectivo, ingresos_banco,
-                 total_ingresos, total_egresos, ganancia))
+                 total_ingresos, total_egresos, ganancia,
+                 selected_sede.nombre if selected_sede else 'Todas'))
 
     if export_format == 'xls':
-        movimientos = base_query.select_related(
-            'usuario', 'turno', 'venta', 'compra'
-        ).order_by('id')
+        movimientos = base_query.select_related('usuario', 'turno', 'venta', 'compra', 'caja__sede').order_by('id')
         book = tablib.Databook([data, _movimientos_dataset(movimientos, tablib)])
         response = HttpResponse(book.export('xls'), content_type='application/vnd.ms-excel')
         response['Content-Disposition'] = (
-            f'attachment; filename="reporte_semanal_{start_week}_{end_week}_{tipo_caja}.xls"'
+            f'attachment; filename="reporte_semanal_{start_week}_{end_week}_{tipo_caja}_{_sufijo_sede(selected_sede)}.xls"'
         )
     else:
         response = HttpResponse(data.export('csv'), content_type='text/csv')
         response['Content-Disposition'] = (
-            f'attachment; filename="reporte_semanal_{start_week}_{end_week}_{tipo_caja}.csv"'
+            f'attachment; filename="reporte_semanal_{start_week}_{end_week}_{tipo_caja}_{_sufijo_sede(selected_sede)}.csv"'
         )
     return response
 
@@ -210,17 +237,36 @@ def reporte_mensual(request):
     selected_year = int(request.GET.get('year', today.year))
     tipo_caja = request.GET.get('tipo_caja', 'CANCHA')
 
-    ingresos_efectivo = MovimientoCaja.objects.filter(caja__fecha__month=selected_month, caja__fecha__year=selected_year, caja__tipo=tipo_caja, tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
-    ingresos_banco = MovimientoCaja.objects.filter(caja__fecha__month=selected_month, caja__fecha__year=selected_year, caja__tipo=tipo_caja, tipo='ingreso', metodo_pago='banco').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
+    selected_sede = _sede_seleccionada(request)
+    base_query = MovimientoCaja.objects.filter(
+        caja__fecha__month=selected_month, caja__fecha__year=selected_year, caja__tipo=tipo_caja
+    )
+    if selected_sede:
+        base_query = base_query.filter(caja__sede=selected_sede)
+
+    ingresos_efectivo = base_query.filter(tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
+    ingresos_banco = base_query.filter(tipo='ingreso', metodo_pago='banco').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
     total_ingresos = ingresos_efectivo + ingresos_banco
-    total_egresos = MovimientoCaja.objects.filter(caja__fecha__month=selected_month, caja__fecha__year=selected_year, caja__tipo=tipo_caja, tipo='egreso').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
+    total_egresos = base_query.filter(tipo='egreso').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
     ganancia = total_ingresos - total_egresos
 
     specific_data = {}
     if tipo_caja == 'CANCHA':
-        specific_data['turnos_count'] = Turno.objects.filter(fecha_hora_inicio__month=selected_month, fecha_hora_inicio__year=selected_year, estado='ocupado').count()
+        ultimo_dia = calendar.monthrange(selected_year, selected_month)[1]
+        month_start, month_end = limites_jornadas(
+            date(selected_year, selected_month, 1), date(selected_year, selected_month, ultimo_dia)
+        )
+        turnos = Turno.objects.filter(
+            fecha_hora_inicio__gte=month_start, fecha_hora_inicio__lt=month_end, estado='ocupado'
+        )
+        if selected_sede:
+            turnos = turnos.filter(cancha__sede=selected_sede)
+        specific_data['turnos_count'] = turnos.count()
     elif tipo_caja == 'BUFET':
-        specific_data['ventas_count'] = Venta.objects.filter(fecha__month=selected_month, fecha__year=selected_year).count()
+        ventas = Venta.objects.filter(fecha__month=selected_month, fecha__year=selected_year)
+        if selected_sede:
+            ventas = ventas.filter(caja__sede=selected_sede)
+        specific_data['ventas_count'] = ventas.count()
 
     context = {
         'selected_month': selected_month,
@@ -235,6 +281,8 @@ def reporte_mensual(request):
         'years': range(2023, today.year + 1),
         'tipo_caja': tipo_caja,
         'tipos_caja': Caja.TIPOS,
+        'sedes': Sede.objects.order_by('nombre'),
+        'selected_sede': selected_sede,
     }
     return render(request, 'core/reporte_mensual.html', context)
 
@@ -250,7 +298,8 @@ def reporte_diario(request):
         selected_date = timezone.localtime(timezone.now()).date()
         selected_date_str = selected_date.strftime('%Y-%m-%d')
 
-    caja = Caja.objects.filter(fecha=selected_date, tipo=tipo_caja).first()
+    selected_sede = _sede_seleccionada(request) or _sede_por_defecto(request.user)
+    caja = Caja.objects.filter(sede=selected_sede, fecha=selected_date, tipo=tipo_caja).first()
 
     report_data = None
     if caja:
@@ -266,7 +315,7 @@ def reporte_diario(request):
 
         specific_data = {}
         if tipo_caja == 'CANCHA':
-            day_start, day_end = _local_day_bounds(selected_date)
+            day_start, day_end = limites_jornadas(selected_date, selected_date)
             specific_data['turnos_count'] = Turno.objects.filter(
                 cancha__sede=caja.sede,
                 fecha_hora_inicio__gte=day_start,
@@ -292,6 +341,8 @@ def reporte_diario(request):
         'report_data': report_data,
         'tipo_caja': tipo_caja,
         'tipos_caja': Caja.TIPOS,
+        'sedes': Sede.objects.order_by('nombre'),
+        'selected_sede': selected_sede,
     }
     return render(request, 'core/reporte_diario.html', context)
 
@@ -309,10 +360,13 @@ def reporte_semanal(request):
     start_week = selected_date - timedelta(days=selected_date.weekday())
     end_week = start_week + timedelta(days=6)
 
+    selected_sede = _sede_seleccionada(request)
     base_query = MovimientoCaja.objects.filter(
         caja__fecha__range=[start_week, end_week],
         caja__tipo=tipo_caja
     )
+    if selected_sede:
+        base_query = base_query.filter(caja__sede=selected_sede)
 
     ingresos_efectivo = base_query.filter(tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
     ingresos_banco = base_query.filter(tipo='ingreso', metodo_pago='banco').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
@@ -333,16 +387,46 @@ def reporte_semanal(request):
         'ganancia': ganancia,
         'tipo_caja': tipo_caja,
         'tipos_caja': Caja.TIPOS,
+        'sedes': Sede.objects.order_by('nombre'),
+        'selected_sede': selected_sede,
     }
     return render(request, 'core/reporte_semanal.html', context)
 
 
 # --- Vistas de Turnos ---
+def _cliente_para_turno(request, turno, nombre, telefono):
+    """
+    Devuelve el cliente que corresponde a los datos del formulario de un turno.
+
+    El teléfono identifica al cliente. Si al editar no cambia, se corrige el nombre del
+    cliente del turno; si pertenece a otro cliente, se usa ese sin renombrarlo.
+    """
+    if turno and turno.cliente and (turno.cliente.telefono or '') == telefono:
+        cliente = turno.cliente
+        if nombre and cliente.nombre != nombre:
+            cliente.nombre = nombre
+            cliente.save(update_fields=['nombre'])
+        return cliente
+
+    if telefono:
+        cliente = Cliente.objects.filter(telefono=telefono).order_by('pk').first()
+        if cliente:
+            if nombre and cliente.nombre != nombre:
+                messages.warning(request, f"El teléfono {telefono} ya pertenece a {cliente.nombre}: el turno quedó a su nombre.")
+            return cliente
+
+    return Cliente.objects.create(nombre=nombre or "Sin Nombre", telefono=telefono or None)
+
+
 @login_required
 @group_required('Administrador', 'Empleado')
 def eliminar_turno(request, turno_id):
     turno = get_object_or_404(Turno, id=turno_id)
     if request.method == 'POST':
+        if turno.tiene_pagos_rendidos():
+            messages.error(request, "No se puede borrar el turno: tiene pagos registrados en una caja que ya fue cerrada.")
+            return redirect('turno_grid')
+
         user = request.user
         monto_efectivo = turno.monto_efectivo
         monto_transferencia = turno.monto_transferencia
@@ -372,12 +456,12 @@ def eliminar_turno(request, turno_id):
 @login_required
 @group_forbidden('Visualizador')
 def turno_grid(request):
-    selected_date_str = request.GET.get('date', timezone.localtime(timezone.now()).strftime('%Y-%m-%d'))
+    selected_date_str = request.GET.get('date', fecha_jornada().strftime('%Y-%m-%d'))
     view_mode = request.GET.get('view', 'day')
     try:
         selected_date = datetime.strptime(selected_date_str, '%Y-%m-%d').date()
     except ValueError:
-        selected_date = timezone.localtime(timezone.now()).date()
+        selected_date = fecha_jornada()
         selected_date_str = selected_date.strftime('%Y-%m-%d')
 
     sede_id = request.GET.get('sede')
@@ -397,21 +481,32 @@ def turno_grid(request):
             messages.error(request, "El formato de la fecha es incorrecto. No se pudo guardar el turno.")
             return redirect(f"{request.path}?date={selected_date_str}&sede={selected_sede.id if selected_sede else ''}&view={view_mode}")
 
-        monto_efectivo = Decimal(request.POST.get('monto_efectivo', '0'))
-        monto_transferencia = Decimal(request.POST.get('monto_transferencia', '0'))
+        turno = None
+        sede_caja, fecha_caja = selected_sede, creation_date
+        pagos_actuales = (Decimal('0'), Decimal('0'))
+        if 'editar_turno' in request.POST:
+            turno = get_object_or_404(Turno, id=turno_id)
+            sede_caja, fecha_caja = turno.cancha.sede, fecha_jornada(turno.fecha_hora_inicio)
+            pagos_actuales = (turno.monto_efectivo, turno.monto_transferencia)
 
-        # Validar que haya una caja de CANCHA abierta para la fecha del turno SOLO si hay un pago
-        if monto_efectivo > 0 or monto_transferencia > 0:
-            if not Caja.objects.filter(sede=selected_sede, fecha=creation_date, abierta=True, tipo='CANCHA').exists():
-                messages.error(request, f"No hay una caja de Cancha abierta para el día {creation_date.strftime('%d/%m/%Y')}. No se puede registrar un pago.")
+        # Con la caja cerrada el formulario deshabilita los pagos y el navegador no los envía:
+        # un monto ausente significa "sin cambios", no cero.
+        monto_efectivo = Decimal(request.POST.get('monto_efectivo', pagos_actuales[0]))
+        monto_transferencia = Decimal(request.POST.get('monto_transferencia', pagos_actuales[1]))
+        cambian_pagos = (monto_efectivo, monto_transferencia) != pagos_actuales
+
+        # Los pagos solo se pueden modificar con la caja de CANCHA de ese día abierta
+        if cambian_pagos:
+            if not Caja.objects.filter(sede=sede_caja, fecha=fecha_caja, abierta=True, tipo='CANCHA').exists():
+                messages.error(request, f"No hay una caja de Cancha abierta para el día {fecha_caja.strftime('%d/%m/%Y')}. No se pueden registrar ni modificar pagos.")
                 return redirect(f"{request.path}?date={selected_date_str}&sede={selected_sede.id if selected_sede else ''}&view={view_mode}")
 
         config = Configuracion.objects.first()
         precio_total = config.precio_turno if config else Decimal('0')
-        nombre_cliente = request.POST.get('nombre_cliente')
-        telefono = request.POST.get('telefono')
+        nombre_cliente = request.POST.get('nombre_cliente', '').strip()
+        telefono = request.POST.get('telefono', '').strip()
 
-        if (monto_efectivo > 0 or monto_transferencia > 0) and (monto_efectivo + monto_transferencia) != precio_total:
+        if cambian_pagos and (monto_efectivo > 0 or monto_transferencia > 0) and (monto_efectivo + monto_transferencia) != precio_total:
             admins = User.objects.filter(groups__name='Administrador')
             for admin in admins:
                 Notificacion.objects.create(
@@ -419,20 +514,21 @@ def turno_grid(request):
                     mensaje=f"Discrepancia de monto en turno de {nombre_cliente}. Precio esperado: ${precio_total}, Recibido: ${monto_efectivo + monto_transferencia}. Acción por {request.user.username}."
                 )
 
-        cliente, _ = Cliente.objects.get_or_create(telefono=telefono, defaults={'nombre': nombre_cliente}) if telefono else (Cliente.objects.create(nombre=nombre_cliente or "Sin Nombre"), False)
         cancha = get_object_or_404(Cancha, id=cancha_id)
+        cliente = _cliente_para_turno(request, turno, nombre_cliente, telefono)
 
-        if 'editar_turno' in request.POST:
-            turno = get_object_or_404(Turno, id=turno_id)
+        if turno:
             turno.cliente = cliente
-            turno.precio_total = precio_total
+            if cambian_pagos:
+                turno.precio_total = precio_total
             turno.monto_efectivo = monto_efectivo
             turno.monto_transferencia = monto_transferencia
             turno.save(user=request.user)
             LogEntry.objects.log_action(user_id=request.user.id, content_type_id=ContentType.objects.get_for_model(Turno).pk, object_id=turno.pk, object_repr=str(turno), action_flag=CHANGE, change_message=f"Turno editado desde grilla por {request.user.username}")
             messages.success(request, f"Turno de {cliente.nombre} actualizado.")
         else:
-            inicio = timezone.make_aware(datetime.combine(creation_date, time(hora)))
+            # La fecha de la grilla es la jornada: los turnos de madrugada caen en el día siguiente.
+            inicio = momento_en_jornada(creation_date, hora)
             fin = inicio + timedelta(hours=1)
             turno = Turno.objects.create(
                 cancha=cancha, cliente=cliente, fecha_hora_inicio=inicio, fecha_hora_fin=fin,
@@ -446,7 +542,7 @@ def turno_grid(request):
         return redirect(f"{request.path}?date={selected_date_str}&sede={selected_sede.id if selected_sede else ''}&view={view_mode}")
 
     canchas = Cancha.objects.filter(sede=selected_sede) if selected_sede else []
-    time_slots = [time(h) for h in range(13, 24)]
+    time_slots = [time(h) for h in horas_turnos()]
     tz = pytz.timezone('America/Argentina/Buenos_Aires')
     
     dias_con_caja_abierta = set()
@@ -467,8 +563,7 @@ def turno_grid(request):
     if view_mode == 'week':
         start_week = selected_date - timedelta(days=selected_date.weekday())
         days_range = [start_week + timedelta(days=i) for i in range(7)]
-        week_start, _ = _local_day_bounds(days_range[0])
-        _, week_end = _local_day_bounds(days_range[-1])
+        week_start, week_end = limites_jornadas(days_range[0], days_range[-1])
         turnos = Turno.objects.filter(
             cancha__sede=selected_sede,
             fecha_hora_inicio__gte=week_start,
@@ -477,18 +572,18 @@ def turno_grid(request):
         turnos_grid = {c.id: {d: {} for d in days_range} for c in canchas}
         for t in turnos:
             local_time = t.fecha_hora_inicio.astimezone(tz)
-            d, h = local_time.date(), local_time.hour
+            d, h = fecha_jornada(t.fecha_hora_inicio), local_time.hour
             if t.cancha.id in turnos_grid and d in turnos_grid[t.cancha.id]:
                 turnos_grid[t.cancha.id][d][h] = t
         context_specific = {'view_mode': 'week', 'days_range': days_range, 'prev_week': (selected_date - timedelta(days=7)).strftime('%Y-%m-%d'), 'next_week': (selected_date + timedelta(days=7)).strftime('%Y-%m-%d')}
     else:
-        day_start, day_end = _local_day_bounds(selected_date)
+        day_start, day_end = limites_jornadas(selected_date, selected_date)
         turnos = Turno.objects.filter(
             cancha__sede=selected_sede,
             fecha_hora_inicio__gte=day_start,
             fecha_hora_inicio__lt=day_end,
         ).select_related('cancha', 'cliente')
-        turnos_grid = {c.id: {h: None for h in range(13, 24)} for c in canchas}
+        turnos_grid = {c.id: {h: None for h in horas_turnos()} for c in canchas}
         for t in turnos:
             h = t.fecha_hora_inicio.astimezone(tz).hour
             if t.cancha.id in turnos_grid and h in turnos_grid[t.cancha.id]:
@@ -500,7 +595,8 @@ def turno_grid(request):
         'turnos_grid': turnos_grid, 'selected_date_str': selected_date_str,
         'precio_sugerido': Configuracion.objects.first().precio_turno if Configuracion.objects.exists() else 0,
         'dias_con_caja_abierta': dias_con_caja_abierta,
-        'today': timezone.localtime(timezone.now()).date(),
+        'today': fecha_jornada(),
+        'hora_corte': settings.HORA_CORTE_JORNADA,
     }
     context.update(context_specific)
     return render(request, 'core/turno_grid.html', context)
@@ -520,41 +616,57 @@ def registrar_venta(request):
         messages.error(request, "Tu usuario no está asociado a ninguna sede.")
         return redirect('admin:index')
 
-    caja_abierta = Caja.objects.filter(sede=sede, tipo='BUFET', abierta=True, fecha=timezone.localtime(timezone.now()).date()).first()
-    if not caja_abierta:
-        messages.error(request, "Para registrar una venta, la caja de BUFET debe estar abierta hoy.")
-        return redirect(f"{reverse('abrir_caja')}?tipo=BUFET")
-
     if request.method == 'POST':
         form = VentaForm(request.POST)
         formset = ItemVentaFormSet(request.POST)
 
         if form.is_valid() and formset.is_valid():
+            fecha_venta = form.cleaned_data['fecha_venta']
             with transaction.atomic():
-                venta = form.save(commit=False)
-                venta.usuario = request.user
-                venta.caja = caja_abierta
-                venta.save()
+                # Se bloquea la caja para que no pueda cerrarse mientras se guarda la venta.
+                caja = Caja.objects.select_for_update().filter(
+                    sede=sede, tipo='BUFET', abierta=True, fecha=fecha_venta
+                ).first()
+                if caja:
+                    venta = form.save(commit=False)
+                    venta.usuario = request.user
+                    venta.caja = caja
+                    # Una venta de otro día queda al final de esa jornada: usar la hora actual
+                    # ubicaría una venta cargada a la 01:00 antes que todas las del día.
+                    ahora = timezone.localtime()
+                    hora = ahora.time() if fecha_venta == ahora.date() else time(23, 59, 59)
+                    venta.fecha = timezone.make_aware(datetime.combine(fecha_venta, hora))
+                    venta.save()
 
-                formset.instance = venta
-                formset.save()
+                    formset.instance = venta
+                    formset.save()
 
-                total_venta = sum(item.cantidad * item.precio_venta_momento for item in venta.itemventa_set.all())
-                venta.total = total_venta
-                venta.save()
+                    total_venta = sum(item.cantidad * item.precio_venta_momento for item in venta.itemventa_set.all())
+                    venta.total = total_venta
+                    venta.save()
 
-                if venta.monto_efectivo > 0:
-                    MovimientoCaja.objects.create(caja=caja_abierta, usuario=request.user, tipo='ingreso', metodo_pago='efectivo', monto=venta.monto_efectivo, descripcion=f"Venta Buffet #{venta.id}", venta=venta)
-                if venta.monto_transferencia > 0:
-                    MovimientoCaja.objects.create(caja=caja_abierta, usuario=request.user, tipo='ingreso', metodo_pago='banco', monto=venta.monto_transferencia, descripcion=f"Venta Buffet #{venta.id}", venta=venta)
+                    if venta.monto_efectivo > 0:
+                        MovimientoCaja.objects.create(caja=caja, usuario=request.user, tipo='ingreso', metodo_pago='efectivo', monto=venta.monto_efectivo, descripcion=f"Venta Buffet #{venta.id}", venta=venta)
+                    if venta.monto_transferencia > 0:
+                        MovimientoCaja.objects.create(caja=caja, usuario=request.user, tipo='ingreso', metodo_pago='banco', monto=venta.monto_transferencia, descripcion=f"Venta Buffet #{venta.id}", venta=venta)
 
-                messages.success(request, f"Venta #{venta.id} registrada.")
-                return redirect('registrar_venta')
+                    messages.success(request, f"Venta #{venta.id} registrada con fecha {fecha_venta.strftime('%d/%m/%Y')}.")
+                    return redirect('registrar_venta')
+
+            # Se vuelve a mostrar el formulario con lo cargado para poder corregir la fecha.
+            form.add_error(
+                'fecha_venta',
+                f"No hay una caja de Bufet abierta para el día {fecha_venta.strftime('%d/%m/%Y')} "
+                f"en la sede {sede.nombre}. La venta no fue registrada.",
+            )
     else:
-        form = VentaForm(initial={'caja': caja_abierta, 'usuario': request.user})
+        form = VentaForm(initial={'usuario': request.user})
         formset = ItemVentaFormSet(queryset=ItemVenta.objects.none())
 
-    context = {'form': form, 'formset': formset, 'caja_abierta': caja_abierta, 'sede': sede}
+    fechas_con_caja = Caja.objects.filter(
+        sede=sede, tipo='BUFET', abierta=True
+    ).order_by('-fecha').values_list('fecha', flat=True)
+    context = {'form': form, 'formset': formset, 'fechas_con_caja': fechas_con_caja, 'sede': sede}
     return render(request, 'core/registrar_venta.html', context)
 
 @login_required
@@ -568,10 +680,11 @@ def registrar_compra(request):
         messages.error(request, "Tu usuario no está asociado a ninguna sede.")
         return redirect('admin:index')
 
-    caja_abierta = Caja.objects.filter(sede=sede, tipo='BUFET', abierta=True, fecha=timezone.localtime(timezone.now()).date()).first()
+    jornada = fecha_jornada()
+    caja_abierta = Caja.objects.filter(sede=sede, tipo='BUFET', abierta=True, fecha=jornada).first()
     if not caja_abierta:
-        messages.error(request, "Para registrar una compra, la caja de BUFET debe estar abierta hoy.")
-        return redirect(f"{reverse('abrir_caja')}?tipo=BUFET")
+        messages.error(request, f"Para registrar una compra, la caja de BUFET del día {jornada.strftime('%d/%m/%Y')} debe estar abierta.")
+        return redirect(f"{reverse('abrir_caja')}?tipo=BUFET&sede={sede.id}")
 
     if request.method == 'POST':
         form = CompraForm(request.POST)
@@ -610,10 +723,11 @@ def registrar_egreso(request):
         return redirect('admin:index')
 
     tipo_caja = request.GET.get('tipo', 'BUFET')
-    caja_abierta = Caja.objects.filter(sede=sede, tipo=tipo_caja, abierta=True, fecha=timezone.localtime(timezone.now()).date()).first()
+    jornada = fecha_jornada()
+    caja_abierta = Caja.objects.filter(sede=sede, tipo=tipo_caja, abierta=True, fecha=jornada).first()
     if not caja_abierta:
-        messages.error(request, f"No se pueden registrar egresos sin una caja de '{tipo_caja}' abierta hoy.")
-        return redirect(f"{reverse('abrir_caja')}?tipo={tipo_caja}")
+        messages.error(request, f"No se pueden registrar egresos sin una caja de '{tipo_caja}' abierta para el día {jornada.strftime('%d/%m/%Y')}.")
+        return redirect(f"{reverse('abrir_caja')}?tipo={tipo_caja}&sede={sede.id}")
 
     if request.method == 'POST':
         form = EgresoForm(request.POST)
@@ -634,6 +748,37 @@ def registrar_egreso(request):
 
     context = {'form': form, 'caja_abierta': caja_abierta, 'sede': sede, 'tipo_caja': tipo_caja}
     return render(request, 'core/registrar_egreso.html', context)
+
+
+@login_required
+@group_required('Administrador')
+def corregir_stock(request):
+    sedes = Sede.objects.order_by('nombre')
+    selected_sede = _sede_seleccionada(request) or _sede_por_defecto(request.user)
+
+    articulos = Articulo.objects.filter(sede=selected_sede).order_by('descripcion')
+
+    if request.method == 'POST':
+        form = CorreccionStockForm(request.POST, articulos=articulos)
+        if form.is_valid():
+            with transaction.atomic():
+                # Orden fijo por pk para que dos correcciones simultáneas no se bloqueen entre sí.
+                cambios = sorted(form.cambios(), key=lambda cambio: cambio[0].pk)
+                correcciones = [
+                    articulo.corregir_stock(stock_nuevo, request.user)
+                    for articulo, stock_nuevo in cambios
+                ]
+            cantidad = sum(correccion is not None for correccion in correcciones)
+            if cantidad:
+                messages.success(request, f"Stock corregido en {cantidad} artículo(s).")
+            else:
+                messages.info(request, "No hubo cambios de stock para registrar.")
+            return redirect(f"{reverse('corregir_stock')}?sede={selected_sede.id if selected_sede else ''}")
+    else:
+        form = CorreccionStockForm(articulos=articulos)
+
+    context = {'form': form, 'sedes': sedes, 'selected_sede': selected_sede}
+    return render(request, 'core/corregir_stock.html', context)
 
 
 @login_required
@@ -658,7 +803,7 @@ def buscar_articulos(request):
 def abrir_caja(request):
     tipo = request.GET.get('tipo', 'CANCHA')
     sede_id = request.GET.get('sede')
-    next_url = request.GET.get('next', 'turno_grid')
+    next_url = request.GET.get('next') or reverse('turno_grid')
 
     if request.method == 'POST':
         monto_inicial = request.POST.get('monto_inicial')
@@ -668,24 +813,38 @@ def abrir_caja(request):
 
         if monto_inicial and sede_id_post and tipo_post:
             sede = get_object_or_404(Sede, id=sede_id_post)
-            if Caja.objects.filter(abierta=True, tipo=tipo_post).exists():
-                 messages.warning(request, f"Ya existe una caja de tipo '{tipo_post}' abierta. Debe cerrarla antes de abrir una nueva.")
+            jornada = fecha_jornada()
+            cajas_sede = Caja.objects.filter(sede=sede, tipo=tipo_post)
+            caja_abierta = cajas_sede.filter(abierta=True).order_by('fecha').first()
+            if caja_abierta:
+                messages.warning(request, f"Ya existe una caja de tipo '{tipo_post}' abierta en la sede {sede.nombre} (día {caja_abierta.fecha.strftime('%d/%m/%Y')}). Debe cerrarla antes de abrir una nueva.")
+            elif cajas_sede.filter(fecha=jornada).exists():
+                messages.warning(request, f"La caja de tipo '{tipo_post}' del día {jornada.strftime('%d/%m/%Y')} en la sede {sede.nombre} ya fue cerrada. No se puede abrir otra para el mismo día.")
             else:
                 Caja.objects.create(
                     sede=sede,
-                    fecha=timezone.localtime(timezone.now()).date(),
+                    fecha=jornada,
                     usuario_apertura=request.user,
                     monto_inicial=Decimal(monto_inicial),
                     abierta=True,
                     tipo=tipo_post
                 )
-                messages.success(request, f"Caja de tipo '{tipo_post}' abierta correctamente.")
+                messages.success(request, f"Caja de tipo '{tipo_post}' abierta correctamente en la sede {sede.nombre}.")
             return redirect(next_url_post)
 
     sedes = Sede.objects.all()
     selected_sede = get_object_or_404(Sede, id=sede_id) if sede_id else (sedes.first() if sedes.exists() else None)
 
-    context = {'sedes': sedes, 'selected_sede': selected_sede, 'tipo_caja': tipo, 'next_url': next_url}
+    # Una caja sin cerrar (por ejemplo, la de la jornada anterior) impide abrir otra.
+    caja_sin_cerrar = Caja.objects.filter(
+        sede=selected_sede, tipo=tipo, abierta=True
+    ).order_by('fecha').first()
+
+    context = {
+        'sedes': sedes, 'selected_sede': selected_sede, 'tipo_caja': tipo, 'next_url': next_url,
+        'caja_sin_cerrar': caja_sin_cerrar,
+        'jornada': fecha_jornada(),
+    }
     return render(request, 'core/abrir_caja.html', context)
 
 @login_required
@@ -693,17 +852,33 @@ def abrir_caja(request):
 def cerrar_caja(request):
     sede_id = request.GET.get('sede')
     tipo = request.GET.get('tipo')
-    next_url = request.GET.get('next', 'turno_grid')
+    next_url = request.GET.get('next') or reverse('turno_grid')
 
     if not sede_id or not tipo:
         messages.error(request, "Se requiere Sede y Tipo para identificar la caja a cerrar.")
         return redirect(next_url)
 
-    try:
-        caja = Caja.objects.get(abierta=True, sede_id=sede_id, tipo=tipo)
-    except Caja.DoesNotExist:
+    cajas_abiertas = list(
+        Caja.objects.filter(abierta=True, sede_id=sede_id, tipo=tipo).select_related('sede').order_by('fecha')
+    )
+    if not cajas_abiertas:
         messages.warning(request, f"No hay una caja de tipo '{tipo}' abierta en la sede seleccionada.")
         return redirect(next_url)
+
+    # El POST envía la fecha de la caja que se mostró, para no cerrar otra por error.
+    fecha = request.POST.get('fecha') or request.GET.get('fecha')
+    if fecha:
+        caja = next((c for c in cajas_abiertas if c.fecha.isoformat() == fecha), None)
+        if caja is None:
+            messages.warning(request, f"No hay una caja de tipo '{tipo}' abierta para la fecha seleccionada.")
+            return redirect(next_url)
+    elif len(cajas_abiertas) == 1:
+        caja = cajas_abiertas[0]
+    else:
+        # Hay varias abiertas: primero se debe elegir cuál cerrar.
+        return render(request, 'core/cerrar_caja.html', {
+            'cajas_abiertas': cajas_abiertas, 'sede_id': sede_id, 'tipo_caja': tipo, 'next_url': next_url,
+        })
 
     # Cálculos para mostrar en el template
     ingresos_efectivo = MovimientoCaja.objects.filter(caja=caja, tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
@@ -733,11 +908,14 @@ def cerrar_caja(request):
                         usuario=admin,
                         mensaje=f"Se registró una diferencia de ${diferencia} en la caja del día {caja.fecha} en la sede {caja.sede.nombre}."
                     )
-            messages.success(f"Caja de tipo '{tipo}' cerrada correctamente.")
+            messages.success(request, f"Caja de tipo '{tipo}' del día {caja.fecha.strftime('%d/%m/%Y')} cerrada correctamente.")
             return redirect(request.POST.get('next', 'turno_grid'))
 
     context = {
         'caja': caja, 
+        'cajas_abiertas': cajas_abiertas,
+        'sede_id': sede_id,
+        'tipo_caja': tipo,
         'monto_final_teorico_efectivo': monto_final_teorico_efectivo, 
         'total_transferencias': total_transferencias,
         'next_url': next_url

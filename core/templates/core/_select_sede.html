@@ -1,0 +1,6 @@
+<select name="sede" class="form-select form-select-sm" aria-label="Sede">
+    {% if permitir_todas %}<option value="">Todas las sedes</option>{% endif %}
+    {% for sede in sedes %}
+        <option value="{{ sede.id }}" {% if sede.id == selected_sede.id %}selected{% endif %}>{{ sede.nombre }}</option>
+    {% endfor %}
+</select>

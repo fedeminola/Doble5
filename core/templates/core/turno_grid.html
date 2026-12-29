@@ -124,7 +124,7 @@
                             <tr>
                                 <th class="sticky-col cancha-col">Cancha</th>
                                 {% for time in time_slots %}
-                                    <th>{{ time|time:"H:i" }}</th>
+                                    <th>{{ time|time:"H:i" }}{% if time.hour < hora_corte %} <small class="text-muted fw-normal" title="Madrugada del día siguiente">+1</small>{% endif %}</th>
                                 {% endfor %}
                             </tr>
                         </thead>
@@ -197,7 +197,7 @@
                                 <tbody>
                                     {% for time in time_slots %}
                                         <tr>
-                                            <td class="sticky-col">{{ time|time:"H:i" }}</td>
+                                            <td class="sticky-col">{{ time|time:"H:i" }}{% if time.hour < hora_corte %} <small class="text-muted fw-normal" title="Madrugada del día siguiente">+1</small>{% endif %}</td>
                                             {% for day in days_range %}
                                                 {% with turno=turnos_grid|get_item:cancha.id|get_item:day|get_item:time.hour %}
                                                     <td>
@@ -342,6 +342,11 @@
             });
         });
 
+        function describirHorario(dateStr, hora) {
+            const madrugada = Number(hora) < {{ hora_corte }} ? ' (madrugada del día siguiente)' : '';
+            return `${dateStr} ${hora.padStart(2, '0')}:00 hs${madrugada}`;
+        }
+
         function setPaymentFieldsState(enabled) {
             document.getElementById('modal_efectivo').disabled = !enabled;
             document.getElementById('modal_transferencia').disabled = !enabled;
@@ -353,7 +358,7 @@
             document.getElementById('cancha_id').value = canchaId;
             document.getElementById('hora').value = hora;
             document.getElementById('modal_date').value = dateStr;
-            document.getElementById('modalTitle').innerText = `Nuevo Turno: ${canchaNombre} - ${dateStr} ${hora}:00 hs`;
+            document.getElementById('modalTitle').innerText = `Nuevo Turno: ${canchaNombre} - ${describirHorario(dateStr, hora)}`;
 
             setPaymentFieldsState(isCajaAbierta);
 
@@ -364,7 +369,7 @@
 
         function editModal(turnoId, canchaId, canchaNombre, hora, dateStr, isCajaAbierta, telefono, nombre, precio, efectivo, transferencia) {
             resetModal();
-            document.getElementById('modalTitle').innerText = `Editar Turno: ${canchaNombre} - ${dateStr} ${hora}:00 hs`;
+            document.getElementById('modalTitle').innerText = `Editar Turno: ${canchaNombre} - ${describirHorario(dateStr, hora)}`;
             document.getElementById('turno_id').value = turnoId;
             document.getElementById('cancha_id').value = canchaId;
             document.getElementById('hora').value = hora;

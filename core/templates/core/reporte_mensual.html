@@ -19,6 +19,7 @@
                         <option value="{{ year }}" {% if year == selected_year %}selected{% endif %}>{{ year }}</option>
                     {% endfor %}
                 </select>
+                {% include "core/_select_sede.html" with permitir_todas=True %}
                 <select name="tipo_caja" class="form-select form-select-sm">
                     {% for tipo_val, tipo_nom in tipos_caja %}
                         <option value="{{ tipo_val }}" {% if tipo_val == tipo_caja %}selected{% endif %}>{{ tipo_nom }}</option>
@@ -31,11 +32,12 @@
             <div class="row">
                 <div class="col-md-6">
                     <h4>Resumen: {{ selected_month }}/{{ selected_year }} - Caja {{ tipo_caja }}</h4>
+                    <p class="text-muted">{% if selected_sede %}{{ selected_sede.nombre }}{% else %}Todas las sedes{% endif %}</p>
                 </div>
                 <div class="col-md-6 text-md-end">
                     <div class="btn-group">
-                        <a href="{% url 'export_reporte_mensual_csv' %}?month={{ selected_month }}&year={{ selected_year }}&tipo_caja={{ tipo_caja }}" class="btn btn-outline-success">Exportar CSV</a>
-                        <a href="{% url 'export_reporte_mensual_csv' %}?month={{ selected_month }}&year={{ selected_year }}&tipo_caja={{ tipo_caja }}&format=xls" class="btn btn-outline-success">Exportar Excel</a>
+                        <a href="{% url 'export_reporte_mensual_csv' %}?month={{ selected_month }}&year={{ selected_year }}&tipo_caja={{ tipo_caja }}&sede={{ selected_sede.id }}" class="btn btn-outline-success">Exportar CSV</a>
+                        <a href="{% url 'export_reporte_mensual_csv' %}?month={{ selected_month }}&year={{ selected_year }}&tipo_caja={{ tipo_caja }}&sede={{ selected_sede.id }}&format=xls" class="btn btn-outline-success">Exportar Excel</a>
                     </div>
                 </div>
             </div>

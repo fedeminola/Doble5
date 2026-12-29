@@ -40,6 +40,14 @@ CSRF_TRUSTED_ORIGINS = CSRF_TRUSTED_ORIGINS_STRING.split(',') if CSRF_TRUSTED_OR
 # White-label setting
 NOMBRE_ESTABLECIMIENTO = os.environ.get('NOMBRE_ESTABLECIMIENTO', 'Doble5')
 
+# Hasta esta hora (0-23) ventas, compras, egresos, turnos y apertura de caja pertenecen
+# al día anterior. Con 0 la jornada cambia a medianoche.
+HORA_CORTE_JORNADA = int(os.environ.get('HORA_CORTE_JORNADA') or 6)
+
+# Hora de la madrugada en que termina el último turno. La grilla llega hasta esa hora,
+# sin pasar de HORA_CORTE_JORNADA. Con 0 el último turno es el de las 23.
+HORA_CIERRE_TURNOS = int(os.environ.get('HORA_CIERRE_TURNOS') or 2)
+
 
 # Application definition
 
@@ -243,6 +251,11 @@ UNFOLD = {
                         "title": "Artículos",
                         "icon": "inventory",
                         "link": "/admin/core/articulo/",
+                    },
+                    {
+                        "title": "Corregir Stock",
+                        "icon": "edit_note",
+                        "link": "/stock/corregir/",
                     },
                     {
                         "title": "Proveedores",
