@@ -1,0 +1,5 @@
+{% for field in item_form.visible_fields %}
+    {% for error in field.errors %}
+        <div class="col-12 text-danger small item-error">{{ field.label }}: {{ error }}</div>
+    {% endfor %}
+{% endfor %}

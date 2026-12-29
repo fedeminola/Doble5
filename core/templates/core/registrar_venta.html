@@ -70,12 +70,17 @@
                                         <i class="bi bi-trash"></i>
                                     </button>
                                 </div>
+                                {% include "core/_errores_item.html" %}
                                 {% if item_form.id %}
                                     {{ item_form.id }}
                                 {% endif %}
                             </div>
                         {% endfor %}
                     </div>
+
+                    {% for error in formset.non_form_errors %}
+                        <div class="alert alert-danger" role="alert">{{ error }}</div>
+                    {% endfor %}
 
                     <div class="d-flex justify-content-start mt-3">
                         <button type="button" id="add-form" class="btn btn-outline-secondary btn-sm">
@@ -85,6 +90,9 @@
 
                     <hr class="my-4">
 
+                    {% for error in form.non_field_errors %}
+                        <div class="alert alert-danger" role="alert">{{ error }}</div>
+                    {% endfor %}
                     <div class="row justify-content-end g-3 align-items-center">
                         <div class="col-md-3">
                             <label class="form-label fw-bold">Efectivo</label>
@@ -163,7 +171,10 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 
-    function updateCalculations() {
+    // El efectivo se completa solo con lo que falta pagar, hasta que se edita a mano.
+    let efectivoManual = false;
+
+    function calcularTotal() {
         let totalVenta = 0;
         document.querySelectorAll('.item-form').forEach(formRow => {
             let cantidadInput = formRow.querySelector('input[name$="-cantidad"]');
@@ -175,12 +186,14 @@ document.addEventListener('DOMContentLoaded', function() {
             totalVenta += subtotal;
         });
         document.getElementById('total-venta').textContent = formatNumber(totalVenta);
-        
-        let efectivoInput = document.getElementById('id_monto_efectivo');
-        let transferenciaInput = document.getElementById('id_monto_transferencia');
-        
-        if ((parseFloat(efectivoInput.value) || 0) === 0 && (parseFloat(transferenciaInput.value) || 0) === 0) {
-            efectivoInput.value = totalVenta.toFixed(2);
+        return totalVenta;
+    }
+
+    function updateCalculations() {
+        const totalVenta = calcularTotal();
+        if (!efectivoManual) {
+            const transferencia = parseFloat(document.getElementById('id_monto_transferencia').value) || 0;
+            document.getElementById('id_monto_efectivo').value = Math.max(totalVenta - transferencia, 0).toFixed(2);
         }
     }
 
@@ -190,7 +203,7 @@ document.addEventListener('DOMContentLoaded', function() {
         }
     });
 
-    document.getElementById('id_monto_efectivo').addEventListener('input', updateCalculations);
+    document.getElementById('id_monto_efectivo').addEventListener('input', () => { efectivoManual = true; });
     document.getElementById('id_monto_transferencia').addEventListener('input', updateCalculations);
 
     addFormButton.addEventListener('click', function() {
@@ -209,6 +222,7 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         });
         template.querySelector('.subtotal-display').value = '0,00';
+        template.querySelectorAll('.item-error').forEach(error => error.remove());
 
         const templateSelect = template.querySelector('select[name$="-articulo"]');
         const templateTomSelectWrapper = template.querySelector('.ts-wrapper');
@@ -262,6 +276,15 @@ document.addEventListener('DOMContentLoaded', function() {
     document.querySelectorAll('.item-form select[name$="-articulo"]').forEach(select => {
         initializeTomSelect(select);
     });
+
+    // Al volver con errores se respeta un efectivo que no coincide con lo calculado.
+    {% if form.is_bound %}
+    efectivoManual = Math.abs(
+        calcularTotal()
+        - (parseFloat(document.getElementById('id_monto_efectivo').value) || 0)
+        - (parseFloat(document.getElementById('id_monto_transferencia').value) || 0)
+    ) >= 0.005;
+    {% endif %}
 
     const desiredForms = 4;
     let existingForms = document.querySelectorAll('.item-form').length;

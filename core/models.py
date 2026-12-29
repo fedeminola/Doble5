@@ -1,5 +1,6 @@
 from django.db import models, transaction
 from django.contrib.auth.models import User
+from django.core.exceptions import ValidationError
 from django.dispatch import receiver
 from django.db.models.signals import post_save, m2m_changed, post_delete
 from django.utils import timezone
@@ -51,6 +52,16 @@ class Turno(models.Model):
     
     observaciones = models.TextField(blank=True)
 
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['cancha', 'fecha_hora_inicio'],
+                condition=models.Q(estado='ocupado'),
+                name='turno_ocupado_unico_por_horario',
+                violation_error_message='Ya hay un turno reservado en esa cancha y horario.',
+            ),
+        ]
+
     def __str__(self):
         fecha_hora = (
             timezone.localtime(
@@ -61,6 +72,25 @@ class Turno(models.Model):
             else self.fecha_hora_inicio
         )
         return f"Turno en {self.cancha} - {fecha_hora.strftime('%d/%m %H:%M')}"
+
+    @classmethod
+    def superpuestos(cls, cancha_id, inicio, fin):
+        """Turnos ocupados de la cancha que comparten algún momento con ese horario."""
+        return cls.objects.filter(
+            cancha_id=cancha_id, estado='ocupado',
+            fecha_hora_inicio__lt=fin, fecha_hora_fin__gt=inicio,
+        )
+
+    def clean(self):
+        super().clean()
+        if self.estado != 'ocupado' or not (self.cancha_id and self.fecha_hora_inicio and self.fecha_hora_fin):
+            return
+        # El mismo horario de inicio ya lo informa la restricción de unicidad.
+        superpuesto = self.superpuestos(
+            self.cancha_id, self.fecha_hora_inicio, self.fecha_hora_fin
+        ).exclude(pk=self.pk).exclude(fecha_hora_inicio=self.fecha_hora_inicio).first()
+        if superpuesto:
+            raise ValidationError(f"El horario se superpone con otro turno reservado: {superpuesto}.")
 
     def tiene_pagos_rendidos(self):
         """Indica si tiene movimientos en una caja cerrada, que ya no deben modificarse."""
@@ -150,7 +180,7 @@ class MovimientoCaja(models.Model):
     descripcion = models.CharField(max_length=255)
     
     turno = models.ForeignKey(Turno, on_delete=models.CASCADE, null=True, blank=True)
-    venta = models.ForeignKey('Venta', on_delete=models.SET_NULL, null=True, blank=True)
+    venta = models.ForeignKey('Venta', on_delete=models.CASCADE, null=True, blank=True)
     compra = models.ForeignKey('Compra', on_delete=models.SET_NULL, null=True, blank=True)
 
     def __str__(self):
@@ -261,6 +291,36 @@ class Venta(models.Model):
     monto_transferencia = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     articulos = models.ManyToManyField(Articulo, through='ItemVenta')
 
+    def esta_rendida(self):
+        """Indica si la venta pertenece a una caja cerrada, que ya no debe modificarse."""
+        return (
+            not self.caja.abierta
+            or MovimientoCaja.objects.filter(venta=self, caja__abierta=False).exists()
+        )
+
+    def sincronizar_total_y_caja(self, usuario):
+        """Recalcula el total según los artículos y deja los ingresos de la caja acordes a los pagos."""
+        self.total = sum(
+            item.cantidad * item.precio_venta_momento for item in self.itemventa_set.all()
+        )
+        self.save(update_fields=['total'])
+        for metodo_pago, monto in (
+            ('efectivo', self.monto_efectivo), ('banco', self.monto_transferencia),
+        ):
+            if monto > 0:
+                valores = {'caja': self.caja, 'monto': monto}
+                MovimientoCaja.objects.update_or_create(
+                    venta=self, tipo='ingreso', metodo_pago=metodo_pago,
+                    defaults=valores,
+                    create_defaults={
+                        **valores, 'usuario': usuario, 'descripcion': f"Venta Buffet #{self.pk}",
+                    },
+                )
+            else:
+                MovimientoCaja.objects.filter(
+                    venta=self, tipo='ingreso', metodo_pago=metodo_pago
+                ).delete()
+
 class ItemVenta(models.Model):
     venta = models.ForeignKey(Venta, on_delete=models.CASCADE)
     articulo = models.ForeignKey(Articulo, on_delete=models.PROTECT)
@@ -289,9 +349,9 @@ class ItemVenta(models.Model):
 
 @receiver(post_delete, sender=ItemVenta)
 def revert_stock_on_itemventa_delete(sender, instance, **kwargs):
-    with transaction.atomic():
-        instance.articulo.stock += instance.cantidad
-        instance.articulo.save()
+    Articulo.objects.filter(pk=instance.articulo_id).update(
+        stock=models.F('stock') + instance.cantidad
+    )
 
 class Compra(models.Model):
     proveedor = models.ForeignKey(Proveedor, on_delete=models.PROTECT)

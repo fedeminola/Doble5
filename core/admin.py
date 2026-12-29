@@ -2,6 +2,8 @@ import logging
 
 from django.contrib import admin
 from django.contrib import messages
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.forms import BaseInlineFormSet
 from django.http import HttpResponse, HttpResponseRedirect
 from django.urls import reverse
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
@@ -89,18 +91,71 @@ class CajaAdmin(ModelAdmin):
         return super().get_queryset(request).select_related('sede', 'usuario_apertura', 'usuario_cierre')
 
 
+class ItemVentaAdminFormSet(BaseInlineFormSet):
+    """Aplica al editar una venta las mismas reglas que al registrarla."""
+
+    def clean(self):
+        super().clean()
+        if any(self.errors):
+            return
+        venta = self.instance
+        items = [
+            form.cleaned_data for form in self.forms
+            if form.cleaned_data.get('articulo') and not form.cleaned_data.get('DELETE')
+        ]
+        if not items:
+            raise ValidationError("La venta debe tener al menos un artículo. Para anularla, usá Eliminar.")
+        for item in items:
+            if item['articulo'].sede_id != venta.caja.sede_id:
+                raise ValidationError(f"El artículo {item['articulo']} es de otra sede.")
+            if item['cantidad'] < 1 or item['precio_venta_momento'] < 0:
+                raise ValidationError(f"Revisá la cantidad y el precio de {item['articulo']}.")
+        if venta.monto_efectivo < 0 or venta.monto_transferencia < 0:
+            raise ValidationError("Los montos de pago no pueden ser negativos.")
+        total = sum(item['cantidad'] * item['precio_venta_momento'] for item in items)
+        pagado = venta.monto_efectivo + venta.monto_transferencia
+        if pagado != total:
+            raise ValidationError(
+                f"El pago (${pagado:.2f}) no coincide con el total de la venta (${total:.2f}). "
+                "Corregí los montos o los artículos."
+            )
+
+
 class ItemVentaInline(admin.TabularInline):
     model = ItemVenta
+    formset = ItemVentaAdminFormSet
     extra = 1
-    readonly_fields = ('precio_venta_momento',)
 
 @admin.register(Venta)
 class VentaAdmin(ModelAdmin):
     inlines = [ItemVentaInline]
     list_display = ('id', 'fecha', 'caja', 'usuario', 'total')
     list_filter = ('fecha', 'caja__sede', 'usuario')
-    search_fields = ('id', 'cliente__nombre', 'cliente__apellido')
-    readonly_fields = ('fecha', 'total')
+    search_fields = ('id', 'usuario__username')
+    readonly_fields = ('caja', 'fecha', 'usuario', 'total')
+
+    def has_add_permission(self, request):
+        # Las ventas se cargan desde "Registrar Venta", que determina la caja.
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        if obj is not None and obj.esta_rendida():
+            return False
+        return super().has_change_permission(request, obj)
+
+    def save_related(self, request, form, formsets, change):
+        super().save_related(request, form, formsets, change)
+        venta = form.instance
+        # Se vuelve a controlar con la caja bloqueada, por si se cerró mientras se editaba.
+        if not Caja.objects.select_for_update().get(pk=venta.caja_id).abierta:
+            raise PermissionDenied("La caja de esta venta ya fue cerrada.")
+        venta.sincronizar_total_y_caja(request.user)
+
+    def has_delete_permission(self, request, obj=None):
+        # Borrar una venta devuelve el stock y quita sus ingresos de la caja.
+        if obj is not None and obj.esta_rendida():
+            return False
+        return super().has_delete_permission(request, obj)
 
 class ItemCompraInline(admin.TabularInline):
     model = ItemCompra

@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
+from django.core.exceptions import ValidationError
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -12,9 +13,15 @@ from datetime import date, datetime, timedelta
 from .jornada import fecha_jornada
 from .models import (
     Articulo, Caja, Cancha, Cliente, Compra, Configuracion, CorreccionStock,
-    ItemCompra, ItemVenta, Notificacion, Sede, Turno, UserProfile, Venta,
+    ItemCompra, ItemVenta, Notificacion, Proveedor, Sede, Turno, UserProfile, Venta,
 )
 from .models import MovimientoCaja
+
+
+def crear_empleado(username):
+    user = get_user_model().objects.create_user(username=username)
+    user.groups.add(Group.objects.get_or_create(name='Empleado')[0])
+    return user
 
 
 class StockTrazabilidadTests(TestCase):
@@ -127,7 +134,7 @@ class TurnoTimezoneTests(TestCase):
 
 class RegistrarVentaFechaTests(TestCase):
     def setUp(self):
-        self.user = get_user_model().objects.create_user(username='vendedor')
+        self.user = crear_empleado('vendedor')
         self.sede = Sede.objects.create(nombre='Sede ventas', direccion='Dirección')
         UserProfile.objects.create(user=self.user, sede=self.sede)
         self.articulo = Articulo.objects.create(
@@ -146,7 +153,7 @@ class RegistrarVentaFechaTests(TestCase):
         }
         return Caja.objects.create(fecha=fecha, **datos)
 
-    def _post(self, fecha):
+    def _post(self, fecha, **datos):
         return self.client.post(self.url, {
             'fecha_venta': fecha.isoformat() if fecha else '',
             'usuario': self.user.pk,
@@ -157,6 +164,7 @@ class RegistrarVentaFechaTests(TestCase):
             'itemventa_set-0-articulo': self.articulo.pk,
             'itemventa_set-0-cantidad': '2',
             'itemventa_set-0-precio_venta_momento': '20',
+            **datos,
         })
 
     def _assert_no_registrada(self, response):
@@ -201,6 +209,63 @@ class RegistrarVentaFechaTests(TestCase):
         # Lo cargado se conserva para poder corregir la fecha.
         self.assertContains(response, f'value="{self.ayer.isoformat()}"')
         self.assertContains(response, f'<option value="{self.articulo.pk}" selected>')
+
+    def _post_item(self, **item):
+        return self._post(self.hoy, **{f'itemventa_set-0-{k}': v for k, v in item.items()})
+
+    def test_sale_without_items_is_rejected(self):
+        self._caja(self.hoy)
+        response = self._post_item(articulo='', precio_venta_momento='')
+        self._assert_no_registrada(response)
+        self.assertContains(response, 'al menos un artículo')
+
+    def test_payment_must_match_total(self):
+        self._caja(self.hoy)
+        for efectivo in ('3', '300'):
+            response = self._post(self.hoy, monto_efectivo=efectivo)
+            self._assert_no_registrada(response)
+            self.assertContains(response, 'no coincide con el total de la venta ($40.00)')
+        self._assert_no_registrada(self._post(self.hoy, monto_efectivo='-10', monto_transferencia='50'))
+
+    def test_invalid_items_are_rejected_with_message(self):
+        self._caja(self.hoy)
+        ajeno = Articulo.objects.create(
+            descripcion='Ajeno', precio_costo=1, precio_venta=20, stock=5,
+            sede=Sede.objects.create(nombre='Otra', direccion='Dirección'),
+        )
+        for item in (
+            {'articulo': ajeno.pk}, {'cantidad': '0'}, {'precio_venta_momento': ''},
+            {'precio_venta_momento': '-20'},
+        ):
+            with self.subTest(item=item):
+                response = self._post_item(**item)
+                self._assert_no_registrada(response)
+                self.assertContains(response, 'item-error"')
+
+    def test_empty_and_removed_rows_are_ignored(self):
+        self._caja(self.hoy)
+        # La fila 1 fue quitada en pantalla; la 2 quedó vacía con su cantidad precargada.
+        self.assertRedirects(self._post(
+            self.hoy, **{
+                'monto_efectivo': '50', 'itemventa_set-TOTAL_FORMS': '4',
+                'itemventa_set-2-cantidad': '1', 'itemventa_set-2-precio_venta_momento': '',
+                'itemventa_set-3-articulo': self.articulo.pk, 'itemventa_set-3-cantidad': '1',
+                'itemventa_set-3-precio_venta_momento': '20',
+            }
+        ), self.url)
+        self.assertEqual(Venta.objects.get().total, 60)
+        self.assertEqual(ItemVenta.objects.count(), 2)
+
+    def test_sale_over_stock_is_registered_with_warning(self):
+        self._caja(self.hoy)
+        response = self._post(self.hoy, **{
+            'itemventa_set-0-cantidad': '12', 'monto_efectivo': '230',
+        })
+        self.assertTrue(Venta.objects.exists())
+        self.assertIn(
+            'stock negativo: Gaseosa (-2)',
+            [str(m) for m in response.wsgi_request._messages][-1],
+        )
 
     def test_date_is_required(self):
         self._caja(self.hoy)
@@ -280,7 +345,7 @@ class CorregirStockTests(TestCase):
 
 class CerrarCajaTests(TestCase):
     def setUp(self):
-        self.user = get_user_model().objects.create_user(username='cajero')
+        self.user = crear_empleado('cajero')
         self.sede = Sede.objects.create(nombre='Sede caja', direccion='Dirección')
         self.hoy = fecha_jornada()
         self.ayer = self.hoy - timedelta(days=1)
@@ -333,7 +398,7 @@ class CerrarCajaTests(TestCase):
 
 class AbrirCajaTests(TestCase):
     def setUp(self):
-        self.user = get_user_model().objects.create_user(username='cajero')
+        self.user = crear_empleado('cajero')
         self.centro = Sede.objects.create(nombre='Centro', direccion='Dirección')
         self.norte = Sede.objects.create(nombre='Norte', direccion='Dirección')
         self.hoy = fecha_jornada()
@@ -407,6 +472,23 @@ class ReportesPorSedeTests(TestCase):
             self.assertEqual(resumen.dict[0]['Sede'], sede.nombre)
             self.assertEqual([m['Sede'] for m in movimientos.dict], [sede.nombre])
 
+    def test_daily_balance_matches_cash_closing(self):
+        caja = Caja.objects.get(sede=self.centro)
+        for metodo, monto in (('efectivo', 15), ('banco', 40)):
+            MovimientoCaja.objects.create(
+                caja=caja, usuario=self.user, tipo='egreso', metodo_pago=metodo,
+                monto=monto, descripcion='Gasto',
+            )
+        datos = self._get('reporte_diario', sede=self.centro.pk).context['report_data']
+        cierre = self.client.get(reverse('cerrar_caja'), {'sede': self.centro.pk, 'tipo': 'BUFET'})
+        _, (resumen, _movimientos) = self._exportar('diario', sede=self.centro.pk)
+        fila = resumen.dict[0]
+        self.assertEqual(datos['balance_final'], 85)
+        self.assertEqual(cierre.context['monto_final_teorico_efectivo'], 85)
+        self.assertEqual(fila['Balance Final'], 85)
+        self.assertEqual(datos['total_egresos'], 55)
+        self.assertEqual((fila['Egresos Efectivo'], fila['Egresos Banco']), (15, 40))
+
     def test_weekly_and_monthly_filter_by_sede_or_include_all(self):
         for periodo in ('semanal', 'mensual'):
             for params, total, nombre, cantidad in (
@@ -450,7 +532,7 @@ class CierreDespuesDeMedianocheTests(TestCase):
         self.addCleanup(reloj.stop)
         self._son_las(2)
 
-        self.user = get_user_model().objects.create_user(username='cajero')
+        self.user = crear_empleado('cajero')
         Sede.objects.create(nombre='Otra sede', direccion='Dirección')
         self.sede = Sede.objects.create(nombre='Sede noche', direccion='Dirección')
         UserProfile.objects.create(user=self.user, sede=self.sede)
@@ -714,3 +796,292 @@ class EditarTurnoPagadoTests(TestCase):
         self.assertEqual(self.turno.cliente, ana)
         self.assertEqual(self.turno.cliente.nombre, 'Ana')
         self.assertContains(self.client.get(reverse('turno_grid')), 'ya pertenece a Ana')
+
+
+class TurnosDuplicadosTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser(username='admin', password='password')
+        self.sede = Sede.objects.create(nombre='Sede', direccion='Dirección')
+        self.cancha = Cancha.objects.create(sede=self.sede, nombre='Cancha 1')
+        self.client.force_login(self.user)
+        self._reservar('Ana')
+
+    def _reservar(self, nombre, hora=20, cancha=None):
+        response = self.client.post(reverse('turno_grid'), {
+            'nuevo_turno': '1', 'cancha_id': (cancha or self.cancha).pk, 'hora': hora,
+            'date': '26/08/2026', 'nombre_cliente': nombre,
+            'monto_efectivo': '0', 'monto_transferencia': '0',
+        })
+        self.assertEqual(response.status_code, 302)
+        return [str(m) for m in response.wsgi_request._messages][-1]
+
+    def _turno(self, hora, minuto=0, **kwargs):
+        inicio = timezone.make_aware(datetime(2026, 8, 26, hora, minuto))
+        return Turno(
+            cancha=self.cancha, fecha_hora_inicio=inicio,
+            fecha_hora_fin=inicio + timedelta(hours=1),
+            **{'estado': 'ocupado', 'precio_total': 0, **kwargs},
+        )
+
+    def test_same_slot_is_rejected(self):
+        self.assertIn('ya está reservado a nombre de Ana', self._reservar('Beto'))
+        self.assertEqual(Turno.objects.count(), 1)
+        self.assertFalse(Cliente.objects.filter(nombre='Beto').exists())
+
+    def test_other_slot_or_cancha_is_allowed(self):
+        self._reservar('Beto', hora=21)
+        self._reservar('Caro', cancha=Cancha.objects.create(sede=self.sede, nombre='Cancha 2'))
+        self.assertEqual(Turno.objects.count(), 3)
+
+    def test_partial_overlap_is_rejected(self):
+        self._turno(21, 30).save()
+        self.assertIn('ya está reservado', self._reservar('Beto', hora=22))
+        self.assertEqual(Turno.objects.count(), 2)
+
+    def test_simultaneous_reservation_is_rejected_by_database(self):
+        with patch.object(Turno, 'superpuestos', return_value=Turno.objects.none()):
+            self.assertIn('acaba de ser reservado', self._reservar('Beto'))
+        self.assertEqual(Turno.objects.count(), 1)
+
+    def test_model_validation_used_by_admin(self):
+        for turno in (self._turno(20), self._turno(20, 30)):
+            with self.assertRaises(ValidationError):
+                turno.full_clean()
+        self._turno(20, estado='libre').full_clean()
+        Turno.objects.get().full_clean()
+
+
+class BorrarVentaTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_superuser(username='admin', password='password')
+        self.sede = Sede.objects.create(nombre='Sede', direccion='Dirección')
+        self.articulos = [
+            Articulo.objects.create(
+                descripcion=nombre, precio_costo=1, precio_venta=10, stock=10, sede=self.sede,
+            ) for nombre in ('Agua', 'Gaseosa')
+        ]
+        self.caja = Caja.objects.create(
+            sede=self.sede, fecha=date(2026, 8, 26), tipo='BUFET',
+            usuario_apertura=self.user, monto_inicial=0,
+        )
+        self.ventas = [self._venta(), self._venta()]
+        self.client.force_login(self.user)
+
+    def _venta(self):
+        venta = Venta.objects.create(caja=self.caja, usuario=self.user, total=50)
+        for articulo, cantidad in zip(self.articulos, (2, 3)):
+            ItemVenta.objects.create(
+                venta=venta, articulo=articulo, cantidad=cantidad, precio_venta_momento=10,
+            )
+        for metodo, monto in (('efectivo', 30), ('banco', 20)):
+            MovimientoCaja.objects.create(
+                caja=self.caja, usuario=self.user, tipo='ingreso', metodo_pago=metodo,
+                monto=monto, descripcion='Venta', venta=venta,
+            )
+        return venta
+
+    def _borrar(self, venta):
+        self.client.post(reverse('admin:core_venta_delete', args=[venta.pk]), {'post': 'yes'})
+
+    def _borrar_seleccionadas(self):
+        self.client.post(reverse('admin:core_venta_changelist'), {
+            'action': 'delete_selected', 'post': 'yes',
+            '_selected_action': [venta.pk for venta in self.ventas],
+        })
+
+    def _estado(self):
+        stocks = tuple(Articulo.objects.order_by('descripcion').values_list('stock', flat=True))
+        return Venta.objects.count(), MovimientoCaja.objects.count(), stocks
+
+    def test_deleting_sale_reverts_stock_and_income(self):
+        self.assertEqual(self._estado(), (2, 4, (6, 4)))
+        self._borrar(self.ventas[0])
+        self.assertEqual(self._estado(), (1, 2, (8, 7)))
+
+    def test_bulk_delete_reverts_everything(self):
+        self._borrar_seleccionadas()
+        self.assertEqual(self._estado(), (0, 0, (10, 10)))
+
+    def test_sale_of_closed_caja_cannot_be_deleted(self):
+        Caja.objects.update(abierta=False)
+        self._borrar(self.ventas[0])
+        self._borrar_seleccionadas()
+        self.assertEqual(self._estado(), (2, 4, (6, 4)))
+
+
+class RegistrarCompraTests(TestCase):
+    def setUp(self):
+        self.user = crear_empleado('comprador')
+        self.sede = Sede.objects.create(nombre='Sede compras', direccion='Dirección')
+        UserProfile.objects.create(user=self.user, sede=self.sede)
+        self.articulo = self._articulo('Agua', self.sede)
+        self.proveedor = Proveedor.objects.create(nombre='Proveedor')
+        Caja.objects.create(
+            sede=self.sede, fecha=fecha_jornada(), tipo='BUFET',
+            usuario_apertura=self.user, monto_inicial=0,
+        )
+        self.client.force_login(self.user)
+
+    def _articulo(self, descripcion, sede):
+        return Articulo.objects.create(
+            descripcion=descripcion, precio_costo=5, precio_venta=10, stock=0, sede=sede,
+        )
+
+    def _post(self, filas, total_filas, **datos):
+        """`filas` asocia el índice de cada fila enviada con sus campos."""
+        items = {
+            f'itemcompra_set-{indice}-{campo}': valor
+            for indice, fila in filas.items() for campo, valor in fila.items()
+        }
+        return self.client.post(reverse('registrar_compra'), {
+            'proveedor': self.proveedor.pk, 'usuario': self.user.pk,
+            'gastos_varios': '10', 'bonificaciones': '4',
+            'itemcompra_set-TOTAL_FORMS': total_filas, 'itemcompra_set-INITIAL_FORMS': '0',
+            **items, **datos,
+        })
+
+    def _fila(self, **datos):
+        return {'articulo': self.articulo.pk, 'cantidad': '2', 'precio_costo_momento': '5', **datos}
+
+    def _assert_rechazada(self, response, texto):
+        self.assertContains(response, texto)
+        self.assertFalse(Compra.objects.exists())
+        self.articulo.refresh_from_db()
+        self.assertEqual(self.articulo.stock, 0)
+
+    def test_empty_and_removed_rows_are_ignored(self):
+        vacia = {'articulo': '', 'cantidad': '1', 'precio_costo_momento': ''}
+        # Las filas 0 y 2 fueron quitadas en pantalla.
+        response = self._post({1: self._fila(), 3: self._fila(), 4: vacia}, 5)
+        self.assertRedirects(response, reverse('registrar_compra'))
+        self.assertEqual(Compra.objects.get().total, 26)
+        self.articulo.refresh_from_db()
+        self.assertEqual(self.articulo.stock, 4)
+
+    def test_purchase_without_items_is_rejected(self):
+        self._assert_rechazada(self._post({0: {'cantidad': '1'}}, 1), 'al menos un artículo')
+
+    def test_invalid_rows_show_their_error(self):
+        ajeno = self._articulo('Ajeno', Sede.objects.create(nombre='Otra', direccion='Dirección'))
+        for datos in (
+            {'articulo': ajeno.pk}, {'articulo': ''}, {'cantidad': '0'},
+            {'precio_costo_momento': ''}, {'precio_costo_momento': '-5'},
+        ):
+            with self.subTest(datos=datos):
+                self._assert_rechazada(self._post({0: self._fila(**datos)}, 1), 'item-error"')
+
+    def test_missing_extra_amounts_show_error(self):
+        self._assert_rechazada(self._post({0: self._fila()}, 1, gastos_varios=''), 'errorlist')
+
+
+class EditarVentaAdminTests(TestCase):
+    def setUp(self):
+        self.empleado = crear_empleado('vendedor')
+        self.admin = get_user_model().objects.create_superuser(username='admin', password='password')
+        self.sede = Sede.objects.create(nombre='Sede', direccion='Dirección')
+        self.agua = self._articulo('Agua', self.sede)
+        self.gaseosa = self._articulo('Gaseosa', self.sede)
+        self.caja = Caja.objects.create(
+            sede=self.sede, fecha=date(2026, 8, 26), tipo='BUFET',
+            usuario_apertura=self.admin, monto_inicial=0,
+        )
+        self.venta = Venta.objects.create(
+            caja=self.caja, usuario=self.empleado, monto_efectivo=20,
+        )
+        self.item = ItemVenta.objects.create(
+            venta=self.venta, articulo=self.agua, cantidad=2, precio_venta_momento=10,
+        )
+        self.venta.sincronizar_total_y_caja(self.empleado)
+        self.url = reverse('admin:core_venta_change', args=[self.venta.pk])
+        self.client.force_login(self.admin)
+
+    def _articulo(self, descripcion, sede):
+        return Articulo.objects.create(
+            descripcion=descripcion, precio_costo=1, precio_venta=10, stock=10, sede=sede,
+        )
+
+    def _editar(self, efectivo, transferencia, cantidad=2, nuevo=None, **datos):
+        datos = {
+            'monto_efectivo': efectivo, 'monto_transferencia': transferencia,
+            'itemventa_set-TOTAL_FORMS': '2', 'itemventa_set-INITIAL_FORMS': '1',
+            'itemventa_set-0-id': self.item.pk, 'itemventa_set-0-venta': self.venta.pk,
+            'itemventa_set-0-articulo': self.agua.pk, 'itemventa_set-0-cantidad': cantidad,
+            'itemventa_set-0-precio_venta_momento': '10',
+            'itemventa_set-1-venta': self.venta.pk, 'itemventa_set-1-cantidad': '1',
+            **datos,
+        }
+        if nuevo:
+            datos.update({
+                'itemventa_set-1-articulo': nuevo.pk, 'itemventa_set-1-precio_venta_momento': '15',
+            })
+        return self.client.post(self.url, datos)
+
+    def _estado(self):
+        self.venta.refresh_from_db()
+        stocks = tuple(Articulo.objects.filter(sede=self.sede).order_by('descripcion').values_list('stock', flat=True))
+        movimientos = dict(self.venta.movimientocaja_set.values_list('metodo_pago', 'monto'))
+        return self.venta.total, stocks, movimientos
+
+    def test_edit_updates_total_stock_and_caja(self):
+        self.assertEqual(self._estado(), (20, (8, 10), {'efectivo': 20}))
+        response = self._editar('25', '20', cantidad=3, nuevo=self.gaseosa)
+        self.assertRedirects(response, reverse('admin:core_venta_changelist'))
+        self.assertEqual(self._estado(), (45, (7, 9), {'efectivo': 25, 'banco': 20}))
+        efectivo = MovimientoCaja.objects.get(metodo_pago='efectivo')
+        self.assertEqual((efectivo.usuario, efectivo.caja), (self.empleado, self.caja))
+
+    def test_changing_payment_method_removes_previous_income(self):
+        self._editar('0', '20')
+        self.assertEqual(self._estado(), (20, (8, 10), {'banco': 20}))
+
+    def test_inconsistent_edits_are_rejected(self):
+        ajeno = self._articulo('Ajeno', Sede.objects.create(nombre='Otra', direccion='Dirección'))
+        for args, kwargs in (
+            (('20', '0'), {'cantidad': 3}),
+            (('35', '0'), {'nuevo': ajeno}),
+            (('0', '0'), {'itemventa_set-0-DELETE': 'on'}),
+            (('-10', '30'), {}),
+            (('0', '0'), {'cantidad': 0}),
+        ):
+            with self.subTest(args=args, kwargs=kwargs):
+                self.assertEqual(self._editar(*args, **kwargs).status_code, 200)
+                self.assertEqual(self._estado(), (20, (8, 10), {'efectivo': 20}))
+
+    def test_sale_of_closed_caja_is_read_only(self):
+        Caja.objects.update(abierta=False)
+        self.assertEqual(self.client.get(self.url).status_code, 200)
+        self.assertEqual(self._editar('30', '0', cantidad=3).status_code, 403)
+        self.assertEqual(self._estado(), (20, (8, 10), {'efectivo': 20}))
+
+    def test_changelist_search_works_and_add_is_disabled(self):
+        response = self.client.get(reverse('admin:core_venta_changelist'), {'q': 'vendedor'})
+        self.assertEqual(response.context['cl'].result_count, 1)
+        self.assertEqual(self.client.get(reverse('admin:core_venta_add')).status_code, 403)
+
+
+class PermisosOperativosTests(TestCase):
+    VISTAS = (
+        'turno_grid', 'registrar_venta', 'registrar_compra', 'registrar_egreso',
+        'abrir_caja', 'cerrar_caja', 'buscar_articulos',
+    )
+
+    def _estados(self, *grupos):
+        user = get_user_model().objects.create_user(username='usuario')
+        user.groups.set([Group.objects.get_or_create(name=nombre)[0] for nombre in grupos])
+        UserProfile.objects.create(
+            user=user, sede=Sede.objects.create(nombre='Sede', direccion='Dirección')
+        )
+        self.client.force_login(user)
+        return {self.client.get(reverse(vista)).status_code for vista in self.VISTAS}
+
+    def test_users_without_operational_group_are_rejected(self):
+        self.assertEqual(self._estados(), {403})
+
+    def test_visualizador_is_rejected(self):
+        self.assertEqual(self._estados('Visualizador'), {403})
+
+    def test_empleado_is_allowed(self):
+        self.assertNotIn(403, self._estados('Empleado'))
+
+    def test_administrador_is_allowed(self):
+        self.assertNotIn(403, self._estados('Administrador'))

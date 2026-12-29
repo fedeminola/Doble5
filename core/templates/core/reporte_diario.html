@@ -69,11 +69,14 @@
                         <div class="p-3 border rounded bg-light">
                             <h6 class="text-uppercase small fw-bold">Total Egresos</h6>
                             <h3 class="text-danger">${{ report_data.total_egresos|human_decimal }}</h3>
+                            <div class="small text-muted">
+                                Ef: ${{ report_data.egresos_efectivo|human_decimal }} | Tr: ${{ report_data.egresos_banco|human_decimal }}
+                            </div>
                         </div>
                     </div>
                     <div class="col-md-3 mb-3">
                         <div class="p-3 border rounded {% if report_data.caja.abierta %}bg-warning-subtle{% else %}bg-primary-subtle{% endif %}">
-                            <h6 class="text-uppercase small fw-bold">Balance Final</h6>
+                            <h6 class="text-uppercase small fw-bold">Balance Final (Efectivo)</h6>
                             <h3>${{ report_data.balance_final|human_decimal }}</h3>
                             <div class="small">
                                 {% if report_data.caja.abierta %}

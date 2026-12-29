@@ -20,7 +20,57 @@ class VentaForm(forms.ModelForm):
             'monto_transferencia': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01'}),
         }
 
-class ItemVentaForm(forms.ModelForm):
+    def clean(self):
+        cleaned_data = super().clean()
+        for campo in ('monto_efectivo', 'monto_transferencia'):
+            if (cleaned_data.get(campo) or 0) < 0:
+                self.add_error(campo, "El monto no puede ser negativo.")
+        return cleaned_data
+
+class ItemForm(forms.ModelForm):
+    """Base de las filas de artículos de ventas y compras."""
+    campo_precio = None
+
+    def __init__(self, *args, sede, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields['articulo'].queryset = Articulo.objects.filter(sede=sede).order_by('descripcion')
+
+    def has_changed(self):
+        # La cantidad viene precargada: una fila sin artículo ni precio (vacía o quitada
+        # en pantalla) no cuenta como cargada.
+        return any(campo in self.changed_data for campo in ('articulo', self.campo_precio))
+
+    def clean(self):
+        cleaned_data = super().clean()
+        cantidad = cleaned_data.get('cantidad')
+        if cantidad is not None and cantidad < 1:
+            self.add_error('cantidad', "La cantidad debe ser al menos 1.")
+        precio = cleaned_data.get(self.campo_precio)
+        if precio is not None and precio < 0:
+            self.add_error(self.campo_precio, "El precio no puede ser negativo.")
+        return cleaned_data
+
+class BaseItemFormSet(forms.BaseInlineFormSet):
+    """Exige al menos un artículo cargado."""
+
+    def _items(self):
+        return [
+            form.cleaned_data for form in self.forms
+            if form.has_changed() and not self._should_delete_form(form)
+        ]
+
+    def clean(self):
+        super().clean()
+        if not any(self.errors) and not self._items():
+            raise forms.ValidationError("Debe cargar al menos un artículo.")
+
+    def total(self):
+        campo_precio = self.form.campo_precio
+        return sum(item['cantidad'] * item[campo_precio] for item in self._items())
+
+class ItemVentaForm(ItemForm):
+    campo_precio = 'precio_venta_momento'
+
     class Meta:
         model = ItemVenta
         fields = ['articulo', 'cantidad', 'precio_venta_momento']
@@ -31,7 +81,7 @@ class ItemVentaForm(forms.ModelForm):
         }
 
 ItemVentaFormSet = forms.inlineformset_factory(
-    Venta, ItemVenta, form=ItemVentaForm,
+    Venta, ItemVenta, form=ItemVentaForm, formset=BaseItemFormSet,
     extra=1, can_delete=True, can_delete_extra=True
 )
 
@@ -78,7 +128,9 @@ class CompraForm(forms.ModelForm):
             'bonificaciones': forms.NumberInput(attrs={'class': 'form-control', 'step': '0.01'}),
         }
 
-class ItemCompraForm(forms.ModelForm):
+class ItemCompraForm(ItemForm):
+    campo_precio = 'precio_costo_momento'
+
     class Meta:
         model = ItemCompra
         fields = ['articulo', 'cantidad', 'precio_costo_momento']
@@ -89,7 +141,7 @@ class ItemCompraForm(forms.ModelForm):
         }
 
 ItemCompraFormSet = forms.inlineformset_factory(
-    Compra, ItemCompra, form=ItemCompraForm,
+    Compra, ItemCompra, form=ItemCompraForm, formset=BaseItemFormSet,
     extra=1, can_delete=True, can_delete_extra=True
 )
 

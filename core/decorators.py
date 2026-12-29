@@ -11,14 +11,3 @@ def group_required(*group_names):
             return True
         raise PermissionDenied
     return user_passes_test(check_groups)
-
-def group_forbidden(*group_names):
-    """
-    Decorator for views that checks that the user is NOT in any of the given
-    groups.
-    """
-    def check_groups(user):
-        if user.groups.filter(name__in=group_names).exists():
-            raise PermissionDenied
-        return True
-    return user_passes_test(check_groups)

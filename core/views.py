@@ -7,7 +7,7 @@ from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib.auth.decorators import login_required
 from django.utils import timezone
 from django.contrib import messages
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Sum, Q
 from .models import (
     Caja, MovimientoCaja, Notificacion, Sede, Cancha, Turno, Cliente,
@@ -23,7 +23,7 @@ from django.contrib.auth.models import User
 from decimal import Decimal
 from datetime import date, datetime, time, timedelta
 from collections import defaultdict
-from .decorators import group_required, group_forbidden
+from .decorators import group_required
 from .jornada import fecha_jornada, horas_turnos, limites_jornadas, momento_en_jornada
 from django.urls import reverse
 from django.utils.text import slugify
@@ -53,6 +53,34 @@ def _sede_por_defecto(user):
 def _sufijo_sede(sede):
     """Parte del nombre de archivo que identifica la sede exportada."""
     return slugify(sede.nombre) or sede.id if sede else 'todas'
+
+
+def _totales_caja(caja):
+    """
+    Totales de los movimientos de una caja.
+
+    El balance es el efectivo que debería haber en la caja, por lo que no incluye
+    ingresos ni egresos por transferencia. Es el mismo valor que se usa al cerrarla.
+    """
+    montos = {
+        (fila['tipo'], fila['metodo_pago']): fila['total']
+        for fila in MovimientoCaja.objects.filter(caja=caja)
+        .values('tipo', 'metodo_pago').annotate(total=Sum('monto')).order_by()
+    }
+    cero = Decimal('0.00')
+    ingresos_efectivo = montos.get(('ingreso', 'efectivo'), cero)
+    ingresos_banco = montos.get(('ingreso', 'banco'), cero)
+    egresos_efectivo = montos.get(('egreso', 'efectivo'), cero)
+    egresos_banco = montos.get(('egreso', 'banco'), cero)
+    return {
+        'ingresos_efectivo': ingresos_efectivo,
+        'ingresos_banco': ingresos_banco,
+        'total_ingresos': ingresos_efectivo + ingresos_banco,
+        'egresos_efectivo': egresos_efectivo,
+        'egresos_banco': egresos_banco,
+        'total_egresos': egresos_efectivo + egresos_banco,
+        'balance_efectivo': caja.monto_inicial + ingresos_efectivo - egresos_efectivo,
+    }
 
 
 def _movimientos_dataset(movimientos, tablib):
@@ -103,16 +131,17 @@ def export_reporte_diario_csv(request):
 
     # Resumen
     headers_resumen = ('Fecha', 'Sede', 'Tipo Caja', 'Monto Inicial', 'Ingresos Efectivo', 'Ingresos Banco', 'Total Ingresos',
-                       'Total Egresos', 'Balance Final')
+                       'Total Egresos', 'Balance Final', 'Egresos Efectivo', 'Egresos Banco')
     dataset = tablib.Dataset(headers=headers_resumen, title='Resumen')
 
-    ingresos_efectivo = MovimientoCaja.objects.filter(caja=caja, tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
-    ingresos_banco = MovimientoCaja.objects.filter(caja=caja, tipo='ingreso', metodo_pago='banco').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
-    total_ingresos = ingresos_efectivo + ingresos_banco
-    total_egresos = MovimientoCaja.objects.filter(caja=caja, tipo='egreso').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
-    balance_final = caja.monto_inicial + ingresos_efectivo - total_egresos if caja.abierta else caja.monto_final_real
+    totales = _totales_caja(caja)
+    balance_final = totales['balance_efectivo'] if caja.abierta else caja.monto_final_real
 
-    dataset.append((caja.fecha, caja.sede.nombre, caja.get_tipo_display(), caja.monto_inicial, ingresos_efectivo, ingresos_banco, total_ingresos, total_egresos, balance_final))
+    dataset.append((
+        caja.fecha, caja.sede.nombre, caja.get_tipo_display(), caja.monto_inicial,
+        totales['ingresos_efectivo'], totales['ingresos_banco'], totales['total_ingresos'],
+        totales['total_egresos'], balance_final, totales['egresos_efectivo'], totales['egresos_banco'],
+    ))
 
     if export_format == 'xls':
         movimientos = MovimientoCaja.objects.filter(caja=caja).select_related('usuario', 'turno', 'venta', 'compra', 'caja__sede').order_by('id')
@@ -303,15 +332,7 @@ def reporte_diario(request):
 
     report_data = None
     if caja:
-        ingresos_efectivo = \
-        MovimientoCaja.objects.filter(caja=caja, tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))[
-            'total'] or Decimal('0.00')
-        ingresos_banco = \
-        MovimientoCaja.objects.filter(caja=caja, tipo='ingreso', metodo_pago='banco').aggregate(total=Sum('monto'))[
-            'total'] or Decimal('0.00')
-        total_ingresos = ingresos_efectivo + ingresos_banco
-        total_egresos = MovimientoCaja.objects.filter(caja=caja, tipo='egreso').aggregate(total=Sum('monto'))[
-                            'total'] or Decimal('0.00')
+        totales = _totales_caja(caja)
 
         specific_data = {}
         if tipo_caja == 'CANCHA':
@@ -328,11 +349,8 @@ def reporte_diario(request):
 
         report_data = {
             'caja': caja,
-            'ingresos_efectivo': ingresos_efectivo,
-            'ingresos_banco': ingresos_banco,
-            'total_ingresos': total_ingresos,
-            'total_egresos': total_egresos,
-            'balance_final': caja.monto_inicial + ingresos_efectivo - total_egresos if caja.abierta else caja.monto_final_real,
+            **totales,
+            'balance_final': totales['balance_efectivo'] if caja.abierta else caja.monto_final_real,
             'specific_data': specific_data,
         }
 
@@ -454,7 +472,7 @@ def eliminar_turno(request, turno_id):
 
 
 @login_required
-@group_forbidden('Visualizador')
+@group_required('Administrador', 'Empleado')
 def turno_grid(request):
     selected_date_str = request.GET.get('date', fecha_jornada().strftime('%Y-%m-%d'))
     view_mode = request.GET.get('view', 'day')
@@ -488,6 +506,16 @@ def turno_grid(request):
             turno = get_object_or_404(Turno, id=turno_id)
             sede_caja, fecha_caja = turno.cancha.sede, fecha_jornada(turno.fecha_hora_inicio)
             pagos_actuales = (turno.monto_efectivo, turno.monto_transferencia)
+
+        else:
+            # La fecha de la grilla es la jornada: los turnos de madrugada caen en el día siguiente.
+            inicio = momento_en_jornada(creation_date, hora)
+            fin = inicio + timedelta(hours=1)
+            ocupante = Turno.superpuestos(cancha_id, inicio, fin).select_related('cliente').first()
+            if ocupante:
+                nombre_ocupante = ocupante.cliente.nombre if ocupante.cliente else 'otro cliente'
+                messages.error(request, f"Ese horario ya está reservado a nombre de {nombre_ocupante}. El turno no se guardó.")
+                return redirect(f"{request.path}?date={selected_date_str}&sede={selected_sede.id if selected_sede else ''}&view={view_mode}")
 
         # Con la caja cerrada el formulario deshabilita los pagos y el navegador no los envía:
         # un monto ausente significa "sin cambios", no cero.
@@ -527,14 +555,17 @@ def turno_grid(request):
             LogEntry.objects.log_action(user_id=request.user.id, content_type_id=ContentType.objects.get_for_model(Turno).pk, object_id=turno.pk, object_repr=str(turno), action_flag=CHANGE, change_message=f"Turno editado desde grilla por {request.user.username}")
             messages.success(request, f"Turno de {cliente.nombre} actualizado.")
         else:
-            # La fecha de la grilla es la jornada: los turnos de madrugada caen en el día siguiente.
-            inicio = momento_en_jornada(creation_date, hora)
-            fin = inicio + timedelta(hours=1)
-            turno = Turno.objects.create(
-                cancha=cancha, cliente=cliente, fecha_hora_inicio=inicio, fecha_hora_fin=fin,
-                estado='ocupado', precio_total=precio_total, monto_efectivo=monto_efectivo,
-                monto_transferencia=monto_transferencia
-            )
+            try:
+                with transaction.atomic():
+                    turno = Turno.objects.create(
+                        cancha=cancha, cliente=cliente, fecha_hora_inicio=inicio, fecha_hora_fin=fin,
+                        estado='ocupado', precio_total=precio_total, monto_efectivo=monto_efectivo,
+                        monto_transferencia=monto_transferencia
+                    )
+            except IntegrityError:
+                # Otra persona reservó el mismo horario entre el control y el guardado.
+                messages.error(request, "Ese horario acaba de ser reservado por otra persona. El turno no se guardó.")
+                return redirect(f"{request.path}?date={selected_date_str}&sede={selected_sede.id if selected_sede else ''}&view={view_mode}")
             turno.save(user=request.user)
             LogEntry.objects.log_action(user_id=request.user.id, content_type_id=ContentType.objects.get_for_model(Turno).pk, object_id=turno.pk, object_repr=str(turno), action_flag=ADDITION, change_message=f"Turno creado desde grilla por {request.user.username}")
             messages.success(request, f"Turno creado con éxito para {cliente.nombre}")
@@ -605,7 +636,7 @@ def turno_grid(request):
 # --- Vistas de Ventas y Compras ---
 
 @login_required
-@group_forbidden('Visualizador')
+@group_required('Administrador', 'Empleado')
 def registrar_venta(request):
     try:
         sede = request.user.userprofile.sede
@@ -618,7 +649,13 @@ def registrar_venta(request):
 
     if request.method == 'POST':
         form = VentaForm(request.POST)
-        formset = ItemVentaFormSet(request.POST)
+        formset = ItemVentaFormSet(request.POST, form_kwargs={'sede': sede})
+
+        if form.is_valid() and formset.is_valid():
+            total_venta = formset.total()
+            total_pagado = form.cleaned_data['monto_efectivo'] + form.cleaned_data['monto_transferencia']
+            if total_pagado != total_venta:
+                form.add_error(None, f"El pago (${total_pagado:.2f}) no coincide con el total de la venta (${total_venta:.2f}). La venta no fue registrada.")
 
         if form.is_valid() and formset.is_valid():
             fecha_venta = form.cleaned_data['fecha_venta']
@@ -641,16 +678,13 @@ def registrar_venta(request):
                     formset.instance = venta
                     formset.save()
 
-                    total_venta = sum(item.cantidad * item.precio_venta_momento for item in venta.itemventa_set.all())
-                    venta.total = total_venta
-                    venta.save()
-
-                    if venta.monto_efectivo > 0:
-                        MovimientoCaja.objects.create(caja=caja, usuario=request.user, tipo='ingreso', metodo_pago='efectivo', monto=venta.monto_efectivo, descripcion=f"Venta Buffet #{venta.id}", venta=venta)
-                    if venta.monto_transferencia > 0:
-                        MovimientoCaja.objects.create(caja=caja, usuario=request.user, tipo='ingreso', metodo_pago='banco', monto=venta.monto_transferencia, descripcion=f"Venta Buffet #{venta.id}", venta=venta)
+                    venta.sincronizar_total_y_caja(request.user)
 
                     messages.success(request, f"Venta #{venta.id} registrada con fecha {fecha_venta.strftime('%d/%m/%Y')}.")
+                    sin_stock = venta.articulos.filter(stock__lt=0).order_by('descripcion').distinct()
+                    if sin_stock:
+                        detalle = ', '.join(f"{articulo.descripcion} ({articulo.stock})" for articulo in sin_stock)
+                        messages.warning(request, f"Artículos con stock negativo: {detalle}. Revisá si falta cargar una compra o corregir el stock.")
                     return redirect('registrar_venta')
 
             # Se vuelve a mostrar el formulario con lo cargado para poder corregir la fecha.
@@ -661,7 +695,7 @@ def registrar_venta(request):
             )
     else:
         form = VentaForm(initial={'usuario': request.user})
-        formset = ItemVentaFormSet(queryset=ItemVenta.objects.none())
+        formset = ItemVentaFormSet(queryset=ItemVenta.objects.none(), form_kwargs={'sede': sede})
 
     fechas_con_caja = Caja.objects.filter(
         sede=sede, tipo='BUFET', abierta=True
@@ -670,7 +704,7 @@ def registrar_venta(request):
     return render(request, 'core/registrar_venta.html', context)
 
 @login_required
-@group_forbidden('Visualizador')
+@group_required('Administrador', 'Empleado')
 def registrar_compra(request):
     try:
         sede = request.user.userprofile.sede
@@ -688,7 +722,7 @@ def registrar_compra(request):
 
     if request.method == 'POST':
         form = CompraForm(request.POST)
-        formset = ItemCompraFormSet(request.POST)
+        formset = ItemCompraFormSet(request.POST, form_kwargs={'sede': sede})
         if form.is_valid() and formset.is_valid():
             with transaction.atomic():
                 compra = form.save(commit=False)
@@ -706,13 +740,13 @@ def registrar_compra(request):
                 return redirect('registrar_compra')
     else:
         form = CompraForm(initial={'usuario': request.user})
-        formset = ItemCompraFormSet(queryset=ItemCompra.objects.none())
+        formset = ItemCompraFormSet(queryset=ItemCompra.objects.none(), form_kwargs={'sede': sede})
 
     context = {'form': form, 'formset': formset, 'sede': sede, 'caja_abierta': caja_abierta}
     return render(request, 'core/registrar_compra.html', context)
 
 @login_required
-@group_forbidden('Visualizador')
+@group_required('Administrador', 'Empleado')
 def registrar_egreso(request):
     try:
         sede = request.user.userprofile.sede
@@ -782,6 +816,7 @@ def corregir_stock(request):
 
 
 @login_required
+@group_required('Administrador', 'Empleado')
 def buscar_articulos(request):
     query = request.GET.get('q', '')
     context = request.GET.get('context', 'venta')
@@ -799,7 +834,7 @@ def buscar_articulos(request):
 # --- Vistas de Caja ---
 
 @login_required
-@group_forbidden('Visualizador')
+@group_required('Administrador', 'Empleado')
 def abrir_caja(request):
     tipo = request.GET.get('tipo', 'CANCHA')
     sede_id = request.GET.get('sede')
@@ -848,7 +883,7 @@ def abrir_caja(request):
     return render(request, 'core/abrir_caja.html', context)
 
 @login_required
-@group_forbidden('Visualizador')
+@group_required('Administrador', 'Empleado')
 def cerrar_caja(request):
     sede_id = request.GET.get('sede')
     tipo = request.GET.get('tipo')
@@ -880,12 +915,9 @@ def cerrar_caja(request):
             'cajas_abiertas': cajas_abiertas, 'sede_id': sede_id, 'tipo_caja': tipo, 'next_url': next_url,
         })
 
-    # Cálculos para mostrar en el template
-    ingresos_efectivo = MovimientoCaja.objects.filter(caja=caja, tipo='ingreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
-    egresos_efectivo = MovimientoCaja.objects.filter(caja=caja, tipo='egreso', metodo_pago='efectivo').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
-    monto_final_teorico_efectivo = caja.monto_inicial + ingresos_efectivo - egresos_efectivo
-    
-    total_transferencias = MovimientoCaja.objects.filter(caja=caja, tipo='ingreso', metodo_pago='banco').aggregate(total=Sum('monto'))['total'] or Decimal('0.00')
+    totales = _totales_caja(caja)
+    monto_final_teorico_efectivo = totales['balance_efectivo']
+    total_transferencias = totales['ingresos_banco']
 
     if request.method == 'POST':
         monto_final_real = request.POST.get('monto_final_real')
